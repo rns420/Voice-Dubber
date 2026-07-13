@@ -17,8 +17,22 @@ Pipeline:
   9. Final video mux
 """
 
-import sys, os, json, shutil, time, subprocess, threading, math, traceback
+import sys, os, json, shutil, time, subprocess, threading, math, traceback, gc
 from pathlib import Path
+
+# Cap BLAS/torch thread fan-out — each thread allocates its own scratch
+# buffers, so on constrained memory (this container has ~8GB total, shared
+# with the dev servers) an unbounded thread pool can multiply peak RAM
+# enough to trigger an OOM kill (visible as the worker exiting with a null
+# code/signal, no Python traceback, mid-transcription or mid-separation).
+_CPU_CAP = max(1, min(4, (os.cpu_count() or 4)))
+os.environ.setdefault("OMP_NUM_THREADS", str(_CPU_CAP))
+os.environ.setdefault("MKL_NUM_THREADS", str(_CPU_CAP))
+try:
+    import torch
+    torch.set_num_threads(_CPU_CAP)
+except Exception:
+    pass
 
 # ── Progress ────────────────────────────────────────────────────────────────
 PROGRESS_FILE: str | None = None
@@ -94,7 +108,11 @@ def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str |
 
         log("Running demucs separation (CPU — may take a few minutes)…")
         with torch.no_grad():
-            sources = apply_model(model, wav_tensor, device="cpu", progress=False)[0]
+            # segment=8 bounds demucs to processing 8s chunks at a time so peak
+            # memory stays roughly constant regardless of video length, instead
+            # of scaling with the full clip duration (a real risk of OOM-killing
+            # the worker on long videos in this memory-constrained container).
+            sources = apply_model(model, wav_tensor, device="cpu", progress=False, segment=8)[0]
         # sources shape: (4, 2, T) — stems: drums, bass, other, vocals
         stem_names = model.sources
         vocals_idx = stem_names.index("vocals")
@@ -114,6 +132,12 @@ def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str |
         ffrun("-i", vocals_path, "-ar", "16000", "-ac", "1", vocals_16k)
 
         log("demucs done — vocal and background tracks separated")
+
+        # Free the (fairly large) demucs model + tensors before the next stage
+        # loads faster-whisper, so the two models' peak memory don't overlap.
+        del model, sources, wav_tensor, vocal_wav, bg_wav
+        gc.collect()
+
         return vocals_16k, bg_path
 
     except Exception as e:
@@ -144,7 +168,7 @@ def _fallback_separate(video: str, work_dir: str) -> tuple[str | None, str | Non
 def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
     from faster_whisper import WhisperModel
     log(f"Loading faster-whisper '{model_name}' (first run downloads model)…")
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=_CPU_CAP, num_workers=1)
     segs, info = model.transcribe(
         audio_path, language="hi",
         vad_filter=True,
@@ -166,6 +190,12 @@ def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
             "words": words,
         })
     log(f"Transcription: {len(results)} segments, detected language confidence {info.language_probability:.2%}")
+
+    # Free the whisper model before later stages (speaker ID, cloning) load
+    # their own models, so peak memory doesn't stack across stages.
+    del model
+    gc.collect()
+
     return results
 
 # ── Stage 4: speaker detection (resemblyzer) ────────────────────────────────

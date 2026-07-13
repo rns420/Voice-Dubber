@@ -392,14 +392,21 @@ router.post("/:id/start", async (req: Request, res: Response) => {
     logger.warn({ jobId: id }, `[worker stderr] ${data.toString().trim()}`);
   });
 
-  child.on("exit", async (code) => {
-    logger.info({ jobId: id, code }, "Worker process exited");
+  child.on("exit", async (code, signal) => {
+    logger.info({ jobId: id, code, signal }, "Worker process exited");
     if (code !== 0) {
       const prog = readProgress(id);
+      // code === null + a signal means the process was killed externally
+      // (most commonly SIGKILL from the OOM killer) rather than failing on
+      // a caught Python exception — there's no traceback for this case, so
+      // give the user an actionable message instead of a generic failure.
+      const crashMessage = signal
+        ? `Worker was killed unexpectedly (signal ${signal}) while ${prog?.stage ?? "processing"} — this usually means it ran out of memory. Try a smaller Whisper model (e.g. "base" instead of "large-v3") or a shorter video.`
+        : prog?.message || "Worker process failed";
       await db.update(jobsTable).set({
         status: "failed",
         stage: "failed",
-        message: prog?.message || "Worker process failed",
+        message: crashMessage,
         updatedAt: new Date(),
       }).where(eq(jobsTable.id, id));
     }

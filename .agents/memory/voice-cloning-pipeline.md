@@ -51,3 +51,11 @@ Cloning order per segment is ChatterBox → XTTS-v2 → generic edge-tts voice (
 ## Speaker reference clips
 Served at `/api/jobs/:id/speakers/:speakerId/sample` as audio/wav.
 Path stored in `jobs/<id>/speakers.json[].refWav`.
+
+## Multi-speaker cloning + fallback
+Each detected speaker gets their own reference clip (`ref_speaker_N.wav`) and the TTS loop clones per-segment against that speaker's own ref — verified correct with a real 2-speaker test (each character kept their own voice). The emergency edge-tts fallback (used only when cloning fails outright) is assigned per speaker from a diverse voice pool (`DEFAULT_FALLBACK_VOICES`) so multiple characters don't collapse into one generic voice; any voice a user hand-picks per speaker via the UI is persisted in `speakers.json` and reused on re-dub.
+
+## OOM risk: worker exits with code=null mid-stage (no Python traceback)
+The Node parent only saw `code: null` on `child.on("exit")` with no error logged from Python — this is the signature of the OS OOM-killer sending SIGKILL, which a Python `try/except` cannot catch, not a normal crash.
+**Why:** demucs + faster-whisper (large-v3) run back-to-back in one long-lived process without releasing memory between stages, and unbounded BLAS/torch thread pools multiply peak RAM; this container only has ~8GB total shared with the dev servers.
+**How to apply:** worker now caps `OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`torch.set_num_threads` to ≤4, chunks demucs separation (`segment=8`) so peak memory doesn't scale with video length, and explicitly `del`+`gc.collect()`s the demucs/whisper models right after each stage finishes. `jobs.ts`'s exit handler now also captures the `signal` argument and surfaces an actionable "likely ran out of memory, try a smaller Whisper model" message instead of a generic failure when `code === null`.
