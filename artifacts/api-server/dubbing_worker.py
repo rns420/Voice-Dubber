@@ -1,402 +1,548 @@
 #!/usr/bin/env python3
 """
-Video Dubbing Worker: Hindi → English with Voice Cloning
-=========================================================
-Pipeline (all free, no API keys):
-  1. FFmpeg          — extract audio from video
-  2. faster-whisper  — transcribe Hindi speech with timestamps (same as pyvideotrans)
-  3. resemblyzer     — embed each segment to detect speakers
-  4. K-means         — cluster embeddings into N speakers
-  5. Google Translate (free web API) — translate Hindi → English
-  6. Coqui XTTS v2   — generate English TTS in each speaker's cloned voice
-                        (reference clip extracted from the original Hindi audio)
-  7. FFmpeg          — assemble: replace Hindi audio, optionally mix background music
+Maximum-Quality Video Dubbing Worker: Hindi → English
+======================================================
+Uses the same libraries and approach as pyvideotrans
+(https://github.com/jianchang512/pyvideotrans) — all free, no API keys.
 
-Libraries mirror what pyvideotrans (github.com/jianchang512/pyvideotrans) uses
-for its local voice-cloning pipeline.
+Pipeline:
+  1. demucs (UVR-quality vocal separation)  ← same approach as pyvideotrans --is_separate
+  2. faster-whisper (Hindi ASR, large-v3)    ← pyvideotrans recogn_type=0
+  3. resemblyzer + K-Means (speaker ID)
+  4. noisereduce → best reference clip per speaker
+  5. deep-translator Google (translation)    ← pyvideotrans translate_type=0
+  6. ChatterBox TTS (voice cloning)          ← pyvideotrans tts_type=7  (XTTS-v2 fallback, edge-tts last resort)
+  7. pyrubberband time-stretch               ← pyvideotrans _rate.py SpeedRate logic
+  8. FFmpeg adelay assembly + audio mix
+  9. Final video mux
 """
 
-import sys
-import json
-import os
-import asyncio
-import subprocess
-import shutil
-import time
-import random
-import math
-import re
+import sys, os, json, shutil, time, subprocess, threading, math, traceback
 from pathlib import Path
 
-PROGRESS_FILE = None
+# ── Progress ────────────────────────────────────────────────────────────────
+PROGRESS_FILE: str | None = None
 
-
-def log(msg: str):
+def log(msg):
     print(f"[WORKER] {msg}", flush=True)
 
-
-def update_progress(stage: str, percent: int, message: str):
+def update_progress(stage: str, pct: int, msg: str):
     if PROGRESS_FILE:
-        data = {"stage": stage, "percent": percent, "message": message}
+        data = {"stage": stage, "percent": pct, "message": msg}
         tmp = PROGRESS_FILE + ".tmp"
         with open(tmp, "w") as f:
             json.dump(data, f)
         os.replace(tmp, PROGRESS_FILE)
-    log(f"[{percent}%] {stage}: {message}")
+    log(f"[{pct:>3}%] {stage}: {msg}")
 
+# ── FFmpeg helpers ───────────────────────────────────────────────────────────
+def ffrun(*args, timeout=600, check=True):
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + list(args)
+    r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed:\n{r.stderr.decode()[:800]}")
+    return r
 
-# ─── FFmpeg helpers ────────────────────────────────────────────────────────────
-
-def get_video_info(video_path: str) -> dict:
-    cmd = ["ffprobe", "-v", "quiet", "-print_format", "json",
-           "-show_format", "-show_streams", video_path]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+def probe(path: str) -> dict:
+    r = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-print_format", "json",
+         "-show_format", "-show_streams", path],
+        capture_output=True, text=True, timeout=30
+    )
     return json.loads(r.stdout)
 
+def duration(path: str) -> float:
+    return float(probe(path)["format"]["duration"])
 
-def extract_audio_wav(video_path: str, out_wav: str, sr: int = 16000, mono: bool = True):
-    """Extract audio as WAV at given sample rate."""
-    channels = "1" if mono else "2"
-    cmd = ["ffmpeg", "-y", "-i", video_path,
-           "-vn", "-ar", str(sr), "-ac", channels, "-f", "wav", out_wav]
-    subprocess.run(cmd, capture_output=True, check=True, timeout=300)
+def channels(path: str) -> int:
+    for s in probe(path).get("streams", []):
+        if s.get("codec_type") == "audio":
+            return int(s.get("channels", 1))
+    return 1
 
+# ── Stage 1: audio extraction ────────────────────────────────────────────────
+def extract_audio(video: str, out16k: str):
+    """Extract mono 16 kHz WAV for ASR."""
+    ffrun("-i", video, "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out16k)
 
-def extract_clip(in_wav: str, out_wav: str, start: float, end: float):
-    """Cut a segment from a WAV file."""
-    duration = end - start
-    cmd = ["ffmpeg", "-y", "-i", in_wav, "-ss", str(start), "-t", str(duration),
-           "-ar", "22050", "-ac", "1", out_wav]
-    subprocess.run(cmd, capture_output=True, check=True, timeout=60)
-
-
-def extract_background_audio(video_path: str, bg_path: str):
-    """Extract background/music by removing center-panned vocals (phase cancellation)."""
-    probe_cmd = ["ffprobe", "-v", "quiet", "-print_format", "json",
-                 "-show_streams", "-select_streams", "a:0", video_path]
-    r = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=30)
-    streams = json.loads(r.stdout).get("streams", [])
-    channels = streams[0].get("channels", 1) if streams else 1
-
-    if channels >= 2:
-        filt = ("[0:a]pan=stereo|c0=c0-c1|c1=c1-c0,"
-                "highpass=f=80,lowpass=f=8000[bg]")
-    else:
-        filt = ("[0:a]equalizer=f=300:width_type=h:width=200:g=-10,"
-                "equalizer=f=3000:width_type=h:width=2000:g=-8[bg]")
-
-    cmd = ["ffmpeg", "-y", "-i", video_path, "-filter_complex", filt,
-           "-map", "[bg]", "-ar", "44100", "-ac", "2", bg_path]
-    r = subprocess.run(cmd, capture_output=True, timeout=300)
-    if r.returncode != 0:
-        cmd = ["ffmpeg", "-y", "-i", video_path, "-vn", "-ar", "44100", "-ac", "2", bg_path]
-        subprocess.run(cmd, capture_output=True, check=True, timeout=300)
-
-
-def assemble_audio_track(tts_segments: list, video_duration: float, output_dir: str) -> str:
+# ── Stage 2: vocal separation (demucs) ──────────────────────────────────────
+def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str | None]:
     """
-    Place each TTS WAV at the correct timestamp using FFmpeg adelay,
-    mix them all into a single audio track.
+    Run demucs (same quality as pyvideotrans UVR --is_separate).
+    Returns (vocals_path, background_path) or (None, None) on failure.
     """
-    if not tts_segments:
-        silence = os.path.join(output_dir, "silence.wav")
-        cmd = ["ffmpeg", "-y", "-f", "lavfi",
-               "-i", f"anullsrc=r=44100:cl=stereo", "-t", str(video_duration), silence]
-        subprocess.run(cmd, capture_output=True, check=True, timeout=60)
-        return silence
-
-    assembled = os.path.join(output_dir, "assembled_tts.wav")
-    inputs = ["-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo", "-t", str(video_duration)]
-    filter_parts = [f"[0]atrim=0:{video_duration}[base]"]
-    cur = "base"
-
-    for idx, seg in enumerate(tts_segments, start=1):
-        delay_ms = int(seg["start"] * 1000)
-        wav = seg["wav"]
-
-        # Normalise to 44100/stereo
-        norm = wav.replace(".wav", "_norm.wav")
-        subprocess.run(["ffmpeg", "-y", "-i", wav, "-ar", "44100", "-ac", "2", norm],
-                       capture_output=True, check=True, timeout=30)
-
-        inputs.extend(["-i", norm])
-        nxt = f"mix{idx}"
-        filter_parts.append(f"[{idx}]adelay={delay_ms}|{delay_ms}[d{idx}]")
-        filter_parts.append(f"[{cur}][d{idx}]amix=inputs=2:normalize=0[{nxt}]")
-        cur = nxt
-
-    filter_parts.append(f"[{cur}]aformat=sample_rates=44100:channel_layouts=stereo[out]")
-    filt = ";".join(filter_parts)
-
-    cmd = ["ffmpeg", "-y"] + inputs + ["-filter_complex", filt, "-map", "[out]",
-                                        "-ar", "44100", "-ac", "2", assembled]
-    log("Assembling TTS audio timeline…")
-    r = subprocess.run(cmd, capture_output=True, timeout=600)
-    if r.returncode != 0:
-        raise RuntimeError(f"FFmpeg assemble error:\n{r.stderr.decode()[:500]}")
-    return assembled
-
-
-def mix_with_background(tts_audio: str, bg_audio: str, final_audio: str, duration: float):
-    cmd = ["ffmpeg", "-y", "-i", tts_audio, "-i", bg_audio,
-           "-filter_complex",
-           f"[0]aformat=sample_rates=44100:channel_layouts=stereo[t];"
-           f"[1]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:{duration}[b];"
-           f"[b]volume=0.25[bq];"
-           f"[t][bq]amix=inputs=2:normalize=0[out]",
-           "-map", "[out]", "-ar", "44100", "-ac", "2", final_audio]
-    r = subprocess.run(cmd, capture_output=True, timeout=300)
-    if r.returncode != 0:
-        log("Mix failed, using TTS-only audio")
-        shutil.copy(tts_audio, final_audio)
-
-
-def build_final_video(input_video: str, audio_path: str, output_path: str):
-    cmd = ["ffmpeg", "-y", "-i", input_video, "-i", audio_path,
-           "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-           "-map", "0:v:0", "-map", "1:a:0", "-shortest", output_path]
-    log("Muxing dubbed audio into video…")
-    r = subprocess.run(cmd, capture_output=True, timeout=600)
-    if r.returncode != 0:
-        raise RuntimeError(f"Final video error:\n{r.stderr.decode()[:500]}")
-
-
-# ─── ASR (faster-whisper) ──────────────────────────────────────────────────────
-
-def transcribe(audio_path: str, model_name: str = "base") -> list:
     try:
-        from faster_whisper import WhisperModel
-    except ImportError:
-        raise RuntimeError("faster-whisper not installed: pip install faster-whisper")
+        import torch, torchaudio
+        from demucs.pretrained import get_model
+        from demucs.apply import apply_model
+        from demucs.audio import AudioFile, save_audio
+        import numpy as np
 
-    log(f"Loading Whisper '{model_name}' on CPU…")
+        log("Loading demucs htdemucs model…")
+        model = get_model("htdemucs")          # state-of-the-art 4-stem model
+        model.eval()
+
+        wav_44k = os.path.join(work_dir, "raw_44k.wav")
+        ffrun("-i", video, "-vn", "-ar", "44100", "-ac", "2", wav_44k)
+
+        wav_tensor, sr = torchaudio.load(wav_44k)
+        if sr != model.samplerate:
+            wav_tensor = torchaudio.functional.resample(wav_tensor, sr, model.samplerate)
+        if wav_tensor.shape[0] == 1:
+            wav_tensor = wav_tensor.repeat(2, 1)
+        wav_tensor = wav_tensor.unsqueeze(0)  # (1, 2, T)
+
+        log("Running demucs separation (CPU — may take a few minutes)…")
+        with torch.no_grad():
+            sources = apply_model(model, wav_tensor, device="cpu", progress=False)[0]
+        # sources shape: (4, 2, T) — stems: drums, bass, other, vocals
+        stem_names = model.sources
+        vocals_idx = stem_names.index("vocals")
+        bg_indices = [i for i in range(len(stem_names)) if i != vocals_idx]
+
+        vocal_wav = sources[vocals_idx]            # (2, T)
+        bg_wav    = sum(sources[i] for i in bg_indices)   # (2, T)
+
+        vocals_path = os.path.join(work_dir, "vocals.wav")
+        bg_path     = os.path.join(work_dir, "background.wav")
+
+        torchaudio.save(vocals_path, vocal_wav, model.samplerate)
+        torchaudio.save(bg_path,    bg_wav,     model.samplerate)
+
+        # Convert vocals to 16 kHz mono for ASR
+        vocals_16k = os.path.join(work_dir, "vocals_16k.wav")
+        ffrun("-i", vocals_path, "-ar", "16000", "-ac", "1", vocals_16k)
+
+        log("demucs done — vocal and background tracks separated")
+        return vocals_16k, bg_path
+
+    except Exception as e:
+        log(f"demucs failed ({e}), falling back to FFmpeg phase-cancel")
+        return _fallback_separate(video, work_dir)
+
+def _fallback_separate(video: str, work_dir: str) -> tuple[str | None, str | None]:
+    try:
+        ch = channels(video)
+        if ch >= 2:
+            filt_bg = "[0:a]pan=stereo|c0=c0-c1|c1=c1-c0,highpass=f=80,lowpass=f=8000[bg]"
+        else:
+            filt_bg = "[0:a]equalizer=f=300:width_type=h:width=200:g=-10[bg]"
+        bg_path = os.path.join(work_dir, "background.wav")
+        ffrun("-i", video, "-filter_complex", filt_bg, "-map", "[bg]",
+              "-ar", "44100", "-ac", "2", bg_path)
+
+        vocals_16k = os.path.join(work_dir, "vocals_16k.wav")
+        ffrun("-i", video, "-vn", "-ar", "16000", "-ac", "1", vocals_16k)
+        return vocals_16k, bg_path
+    except Exception as e:
+        log(f"Fallback separation also failed: {e}")
+        vocals_16k = os.path.join(work_dir, "audio_16k.wav")
+        ffrun("-i", video, "-vn", "-ar", "16000", "-ac", "1", vocals_16k)
+        return vocals_16k, None
+
+# ── Stage 3: ASR (faster-whisper) ───────────────────────────────────────────
+def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
+    from faster_whisper import WhisperModel
+    log(f"Loading faster-whisper '{model_name}' (first run downloads model)…")
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    segs, _ = model.transcribe(audio_path, language="hi",
-                                vad_filter=True,
-                                vad_parameters={"min_silence_duration_ms": 400})
-    results = [{"start": s.start, "end": s.end, "text": s.text.strip()}
-               for s in segs if s.text.strip()]
-    log(f"Transcription: {len(results)} segments")
+    segs, info = model.transcribe(
+        audio_path, language="hi",
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 300, "threshold": 0.5},
+        word_timestamps=True,
+    )
+    results = []
+    for s in segs:
+        text = s.text.strip()
+        if not text:
+            continue
+        words = []
+        if s.words:
+            words = [{"start": w.start, "end": w.end, "word": w.word} for w in s.words]
+        results.append({
+            "start": round(s.start, 3),
+            "end":   round(s.end,   3),
+            "text":  text,
+            "words": words,
+        })
+    log(f"Transcription: {len(results)} segments, detected language confidence {info.language_probability:.2%}")
     return results
 
-
-# ─── Speaker detection (resemblyzer) ──────────────────────────────────────────
-
-def detect_speakers(audio_16k_path: str, segments: list, num_speakers: int) -> list:
-    """
-    Returns a per-segment speaker index list (same length as segments).
-    Uses resemblyzer VoiceEncoder + K-means clustering.
-    """
-    try:
-        from resemblyzer import VoiceEncoder, preprocess_wav
-        import numpy as np
-        from sklearn.cluster import KMeans
-    except ImportError:
-        raise RuntimeError("Install: pip install resemblyzer scikit-learn")
-
+# ── Stage 4: speaker detection (resemblyzer) ────────────────────────────────
+def detect_speakers(audio_16k: str, segments: list, num_speakers: int) -> list[int]:
     import soundfile as sf
+    import numpy as np
+    from resemblyzer import VoiceEncoder, preprocess_wav
+    from sklearn.cluster import KMeans, AgglomerativeClustering
 
-    log("Loading audio for speaker detection…")
-    wav_full, sr = sf.read(audio_16k_path)
-    if wav_full.ndim > 1:
-        wav_full = wav_full.mean(axis=1)
+    wav, sr = sf.read(audio_16k)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    wav = wav.astype("float32")
 
     encoder = VoiceEncoder("cpu")
-    embeddings = []
-    valid_idx = []
-
+    embeds, valid = [], []
     for i, seg in enumerate(segments):
-        start_s = int(seg["start"] * sr)
-        end_s   = int(seg["end"] * sr)
-        clip = wav_full[start_s:end_s]
-        if len(clip) < sr * 0.5:           # skip clips shorter than 0.5 s
-            embeddings.append(None)
-            continue
+        s, e = int(seg["start"] * sr), int(seg["end"] * sr)
+        clip = wav[s:e]
+        if len(clip) < sr * 0.4:
+            embeds.append(None); continue
         try:
-            clip_f32 = clip.astype("float32")
-            embed = encoder.embed_utterance(preprocess_wav(clip_f32, sr))
-            embeddings.append(embed)
-            valid_idx.append(i)
+            em = encoder.embed_utterance(preprocess_wav(clip, sr))
+            embeds.append(em); valid.append(i)
         except Exception:
-            embeddings.append(None)
+            embeds.append(None)
 
-    if not valid_idx:
-        log("Speaker detection failed (no valid clips); assigning all to speaker_1")
+    if not valid:
         return [0] * len(segments)
 
-    n = min(num_speakers, len(valid_idx))
-    valid_embeds = [embeddings[i] for i in valid_idx]
+    n = min(num_speakers, len(valid))
+    valid_embs = np.array([embeds[i] for i in valid])
 
     if n == 1:
-        labels_valid = [0] * len(valid_embeds)
+        labels_v = [0] * len(valid)
     else:
-        km = KMeans(n_clusters=n, n_init=10, random_state=42)
-        labels_valid = km.fit_predict(valid_embeds).tolist()
+        # Use AgglomerativeClustering for better results with few samples
+        if len(valid_embs) >= n * 2:
+            clf = AgglomerativeClustering(n_clusters=n, linkage="ward")
+        else:
+            clf = KMeans(n_clusters=n, n_init=20, random_state=42)
+        labels_v = clf.fit_predict(valid_embs).tolist()
 
-    # Map back: invalid clips get nearest valid neighbour's label
     labels = [None] * len(segments)
-    for pos, orig_i in enumerate(valid_idx):
-        labels[orig_i] = labels_valid[pos]
-
+    for pos, orig in enumerate(valid):
+        labels[orig] = labels_v[pos]
     last = 0
     for i in range(len(labels)):
         if labels[i] is None:
             labels[i] = last
         else:
             last = labels[i]
-
-    log(f"Speaker detection: {n} speakers across {len(segments)} segments")
+    log(f"Speaker detection: assigned {n} speaker(s) across {len(segments)} segments")
     return labels
 
-
-# ─── Reference clip extraction ────────────────────────────────────────────────
-
-def extract_reference_clips(audio_16k_path: str, segments: list,
-                            speaker_labels: list, num_speakers: int,
-                            output_dir: str) -> dict:
-    """
-    For each speaker, find the longest continuous block of their segments
-    and extract a 10–30 s reference WAV from it.
-    Returns {speaker_idx: path_to_wav_22050hz}.
-    """
+# ── Stage 5: reference clip extraction + noise reduction ────────────────────
+def extract_references(audio_16k: str, segments: list, labels: list,
+                       num_speakers: int, out_dir: str) -> dict:
     import soundfile as sf
     import numpy as np
+    try:
+        import noisereduce as nr
+        HAS_NR = True
+    except ImportError:
+        HAS_NR = False
 
-    wav, sr = sf.read(audio_16k_path)
+    wav, sr = sf.read(audio_16k)
     if wav.ndim > 1:
         wav = wav.mean(axis=1)
+    wav = wav.astype("float32")
 
-    speaker_clips: dict = {}  # speaker_idx → list of (start_sec, end_sec)
-    for seg, sp in zip(segments, speaker_labels):
-        speaker_clips.setdefault(sp, []).append((seg["start"], seg["end"]))
+    by_speaker: dict[int, list] = {}
+    for seg, sp in zip(segments, labels):
+        by_speaker.setdefault(sp, []).append((seg["start"], seg["end"]))
 
     refs = {}
-    for sp_idx, clips in speaker_clips.items():
-        # Merge consecutive clips, pick the longest block
+    for sp, clips in by_speaker.items():
         clips.sort()
+        # Merge nearby clips
         merged = [list(clips[0])]
         for s, e in clips[1:]:
-            if s - merged[-1][1] < 2.0:
+            if s - merged[-1][1] < 1.5:
                 merged[-1][1] = e
             else:
                 merged.append([s, e])
         merged.sort(key=lambda x: x[1] - x[0], reverse=True)
 
-        # Target 15 s (min 3 s, max 30 s)
-        best_start, best_end = merged[0]
-        dur = min(30.0, best_end - best_start)
-        if dur < 3.0:
-            # stitch multiple blocks
-            stitched = []
+        # Find best 15–30 s block
+        best_s, best_e = merged[0]
+        dur = best_e - best_s
+        if dur < 5.0:
+            # stitch
             total = 0.0
+            stitched = []
             for s, e in merged:
                 stitched.append((s, e))
                 total += e - s
-                if total >= 10.0:
+                if total >= 12.0:
                     break
-            best_start = stitched[0][0]
-            best_end   = stitched[-1][1]
-            dur = sum(e - s for s, e in stitched)
+            best_s = stitched[0][0]
+            best_e = stitched[-1][1]
 
-        start_i = int(best_start * sr)
-        end_i   = min(int(best_end * sr), len(wav))
-        clip = wav[start_i:end_i]
+        best_e = min(best_e, best_s + 30.0)
+        si, ei = int(best_s * sr), min(int(best_e * sr), len(wav))
+        clip = wav[si:ei]
 
-        # Resample to 22050 for XTTS
-        ref_path = os.path.join(output_dir, f"ref_speaker_{sp_idx + 1}.wav")
-        tmp_16k  = ref_path + ".tmp16k.wav"
+        if HAS_NR:
+            try:
+                clip = nr.reduce_noise(y=clip, sr=sr, stationary=False, prop_decrease=0.7)
+            except Exception:
+                pass
+
+        tmp_16k = os.path.join(out_dir, f"ref_sp{sp+1}_16k.wav")
         sf.write(tmp_16k, clip, sr)
-        subprocess.run(["ffmpeg", "-y", "-i", tmp_16k,
-                        "-ar", "22050", "-ac", "1", ref_path],
-                       capture_output=True, check=True, timeout=60)
-        os.remove(tmp_16k)
 
-        refs[sp_idx] = ref_path
-        log(f"Speaker {sp_idx + 1} reference: {dur:.1f}s clip → {ref_path}")
+        ref_22k = os.path.join(out_dir, f"ref_speaker_{sp+1}.wav")
+        ffrun("-i", tmp_16k, "-ar", "22050", "-ac", "1", ref_22k)
+        try:
+            os.remove(tmp_16k)
+        except Exception:
+            pass
+
+        refs[sp] = ref_22k
+        log(f"Speaker {sp+1}: reference clip {best_e-best_s:.1f}s → {ref_22k}")
 
     return refs
 
+# ── Stage 6: translation ─────────────────────────────────────────────────────
+def translate_segments(segments: list) -> list[dict]:
+    try:
+        from deep_translator import GoogleTranslator
+        translator = GoogleTranslator(source="hi", target="en")
+        USE_DEEP = True
+    except ImportError:
+        USE_DEEP = False
 
-# ─── Translation ──────────────────────────────────────────────────────────────
-
-def translate_batch(texts: list) -> list:
-    """Google Translate web endpoint — free, no API key."""
     import requests as req
 
-    url = "https://translate.googleapis.com/translate_a/single"
-    headers = {"User-Agent": "Mozilla/5.0"}
-    results = []
+    def _deep_translate(text: str) -> str:
+        if USE_DEEP:
+            try:
+                return translator.translate(text) or text
+            except Exception:
+                pass
+        # fallback gtx
+        try:
+            r = req.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "hi", "tl": "en", "dt": "t", "q": text},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=15,
+            )
+            return "".join(item[0] for item in r.json()[0] if item[0])
+        except Exception:
+            return text
 
-    batch_size = 5
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
+    results = []
+    batch, batch_idx = [], []
+
+    def flush_batch():
+        if not batch:
+            return
         combined = "\n||||\n".join(batch)
         try:
-            r = req.get(url, params={"client": "gtx", "sl": "hi", "tl": "en",
-                                      "dt": "t", "q": combined},
-                        headers=headers, timeout=15)
-            r.raise_for_status()
-            en = "".join(item[0] for item in r.json()[0] if item[0])
+            en = _deep_translate(combined)
             parts = en.split("||||")
-            while len(parts) < len(batch):
-                parts.append("")
-            results.extend([p.strip() for p in parts])
-        except Exception as e:
-            log(f"Translation error batch {i}: {e}")
-            results.extend(batch)
-        time.sleep(0.3)
+        except Exception:
+            parts = batch
+        while len(parts) < len(batch):
+            parts.append("")
+        for orig_i, en_text in zip(batch_idx, parts):
+            results[orig_i]["en"] = en_text.strip()
+        batch.clear(); batch_idx.clear()
 
+    for i, seg in enumerate(segments):
+        results.append({"start": seg["start"], "end": seg["end"],
+                        "hi": seg["text"], "en": "", "words": seg.get("words", [])})
+        batch.append(seg["text"]); batch_idx.append(i)
+        if len(batch) >= 8:
+            flush_batch(); time.sleep(0.4)
+
+    flush_batch()
+    log(f"Translation done: {len(results)} segments")
     return results
 
+# ── Stage 7: TTS with voice cloning ─────────────────────────────────────────
+_chatterbox_model = None
 
-# ─── Voice Cloning TTS (Coqui XTTS v2) ────────────────────────────────────────
+def _load_chatterbox():
+    global _chatterbox_model
+    if _chatterbox_model is not None:
+        return _chatterbox_model
+    try:
+        from chatterbox.tts import ChatterboxTTS
+        log("Loading ChatterBox TTS (downloads ~1.2 GB on first run)…")
+        _chatterbox_model = ChatterboxTTS.from_pretrained(device="cpu")
+        log("ChatterBox ready")
+        return _chatterbox_model
+    except Exception as e:
+        log(f"ChatterBox unavailable: {e}")
+        return None
 
 _xtts_model = None
 
-def get_xtts():
+def _load_xtts():
     global _xtts_model
     if _xtts_model is not None:
         return _xtts_model
-
     try:
-        from TTS.api import TTS
-    except ImportError:
-        raise RuntimeError(
-            "Coqui TTS not installed.\n"
-            "Run: pip install TTS\n"
-            "(requires torch — pip install torch --index-url https://download.pytorch.org/whl/cpu)"
-        )
+        os.environ.setdefault("COQUI_TOS_AGREED", "1")
+        from TTS.api import TTS as CoquiTTS
+        log("Loading Coqui XTTS-v2 (downloads ~1.9 GB on first run)…")
+        _xtts_model = CoquiTTS("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
+        log("XTTS-v2 ready")
+        return _xtts_model
+    except Exception as e:
+        log(f"XTTS-v2 unavailable: {e}")
+        return None
 
-    log("Loading XTTS v2 model (first run downloads ~1.9 GB)…")
-    # Agree to model licence programmatically
-    os.environ.setdefault("COQUI_TOS_AGREED", "1")
-    _xtts_model = TTS("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
-    log("XTTS v2 ready")
-    return _xtts_model
+def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
+                      fallback_voice: str = "en-US-GuyNeural") -> bool:
+    """
+    Try voice cloning in order: ChatterBox → XTTS-v2 → edge-tts.
+    Returns True if clone succeeded, False if fell back to edge-tts.
+    """
+    # 1. ChatterBox
+    cb = _load_chatterbox()
+    if cb and ref_wav and os.path.exists(ref_wav):
+        try:
+            import torchaudio
+            wav = cb.generate(text, audio_prompt_path=ref_wav, exaggeration=0.5, cfg_weight=0.5)
+            torchaudio.save(out_wav, wav, cb.sr)
+            if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
+                return True
+        except Exception as e:
+            log(f"ChatterBox segment failed: {e}")
 
+    # 2. XTTS-v2
+    xtts = _load_xtts()
+    if xtts and ref_wav and os.path.exists(ref_wav):
+        try:
+            xtts.tts_to_file(text=text, speaker_wav=ref_wav, language="en", file_path=out_wav)
+            if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
+                return True
+        except Exception as e:
+            log(f"XTTS-v2 segment failed: {e}")
 
-def clone_voice_tts(text: str, ref_wav: str, out_wav: str, language: str = "en"):
-    """Generate speech in the speaker's cloned voice using Coqui XTTS v2."""
-    tts = get_xtts()
-    tts.tts_to_file(
-        text=text,
-        speaker_wav=ref_wav,
-        language=language,
-        file_path=out_wav,
+    # 3. edge-tts fallback
+    try:
+        import asyncio, edge_tts
+        mp3 = out_wav + ".mp3"
+        asyncio.run(edge_tts.Communicate(text, fallback_voice).save(mp3))
+        ffrun("-i", mp3, "-ar", "22050", "-ac", "1", out_wav)
+        try: os.remove(mp3)
+        except Exception: pass
+        return False
+    except Exception as e:
+        log(f"edge-tts fallback also failed: {e}")
+        return False
+
+# ── Stage 8: time-stretch (lip-sync quality) ─────────────────────────────────
+def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
+    """
+    Pitch-preserving speed adjustment to match original video slot duration.
+    Mirrors pyvideotrans SpeedRate logic: pyrubberband → atempo chain.
+    Max stretch 2.5× / min 0.5×.
+    """
+    try:
+        actual = duration(in_wav)
+        ratio = actual / target_sec   # >1 = TTS is too slow → must speed up
+
+        if abs(ratio - 1.0) < 0.05:  # within 5% → no adjustment needed
+            shutil.copy(in_wav, out_wav)
+            return True
+
+        ratio = max(0.5, min(2.5, ratio))
+
+        # Try pyrubberband first (pitch-preserving)
+        try:
+            import pyrubberband as pyrb
+            import soundfile as sf
+            y, sr = sf.read(in_wav)
+            y_stretched = pyrb.time_stretch(y, sr, ratio)
+            sf.write(out_wav, y_stretched, sr)
+            return True
+        except Exception as e:
+            log(f"pyrubberband failed ({e}), using atempo")
+
+        # FFmpeg atempo fallback (max 2.0× per filter, chain for higher)
+        filters = []
+        r = ratio
+        while r > 2.0:
+            filters.append("atempo=2.0"); r /= 2.0
+        while r < 0.5:
+            filters.append("atempo=0.5"); r /= 0.5
+        filters.append(f"atempo={r:.6f}")
+        ffrun("-i", in_wav, "-af", ",".join(filters), "-ar", "22050", out_wav)
+        return True
+
+    except Exception as e:
+        log(f"time_stretch failed ({e}), using original")
+        shutil.copy(in_wav, out_wav)
+        return False
+
+# ── Stage 9: audio assembly ──────────────────────────────────────────────────
+def assemble_timeline(segments_ready: list, video_dur: float, out_dir: str) -> str:
+    """
+    Place each WAV at correct timestamp with adelay, mix into single track.
+    segments_ready: [{start, wav}]
+    """
+    if not segments_ready:
+        silence = os.path.join(out_dir, "silence.wav")
+        ffrun("-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo",
+              "-t", str(video_dur), silence)
+        return silence
+
+    assembled = os.path.join(out_dir, "assembled.wav")
+
+    # Build FFmpeg inputs + filter
+    inputs = ["-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo", "-t", str(video_dur)]
+    fparts = [f"[0]atrim=0:{video_dur},aformat=sample_rates=44100:channel_layouts=stereo[base]"]
+    cur = "base"
+
+    for idx, seg in enumerate(segments_ready, start=1):
+        delay_ms = int(seg["start"] * 1000)
+        norm_wav = seg["wav"] + ".norm.wav"
+        ffrun("-i", seg["wav"], "-ar", "44100", "-ac", "2",
+              "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", norm_wav,
+              check=False)
+        if not os.path.exists(norm_wav) or os.path.getsize(norm_wav) < 100:
+            shutil.copy(seg["wav"], norm_wav)
+            ffrun("-i", norm_wav, "-ar", "44100", "-ac", "2",
+                  norm_wav + "2.wav", check=False)
+            if os.path.exists(norm_wav + "2.wav"):
+                os.replace(norm_wav + "2.wav", norm_wav)
+
+        inputs.extend(["-i", norm_wav])
+        nxt = f"m{idx}"
+        fparts.append(f"[{idx}]adelay={delay_ms}|{delay_ms}[d{idx}]")
+        fparts.append(f"[{cur}][d{idx}]amix=inputs=2:normalize=0[{nxt}]")
+        cur = nxt
+
+    fparts.append(f"[{cur}]aformat=sample_rates=44100:channel_layouts=stereo[out]")
+
+    cmd_args = inputs + ["-filter_complex", ";".join(fparts),
+                         "-map", "[out]", "-ar", "44100", "-ac", "2", assembled]
+    log(f"Assembling {len(segments_ready)} segments into audio timeline…")
+    r = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + cmd_args,
+                       capture_output=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError(f"Assembly failed:\n{r.stderr.decode()[:500]}")
+    return assembled
+
+def mix_background(tts_audio: str, bg_audio: str, out: str, dur: float):
+    ffrun(
+        "-i", tts_audio, "-i", bg_audio,
+        "-filter_complex",
+        f"[0]aformat=sample_rates=44100:channel_layouts=stereo[t];"
+        f"[1]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:{dur},aloop=0:size=2e9[b];"
+        f"[b]volume=0.2[bq];"
+        f"[t][bq]amix=inputs=2:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[out]",
+        "-map", "[out]", "-ar", "44100", "-ac", "2", out,
     )
 
+def build_video(input_video: str, audio: str, out: str):
+    ffrun(
+        "-i", input_video, "-i", audio,
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "256k", "-ar", "44100",
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-movflags", "+faststart",
+        "-shortest", out,
+    )
 
-# ─── Main pipeline ────────────────────────────────────────────────────────────
-
-def run_dubbing(
-    job_id: str,
-    input_path: str,
-    output_dir: str,
-    voice_role: str,           # fallback Edge-TTS voice if cloning unavailable
-    whisper_model: str,
-    num_speakers: int,
-    separate_background: bool,
-):
+# ── Main pipeline ────────────────────────────────────────────────────────────
+def run_dubbing(job_id, input_path, output_dir, voice_role,
+                whisper_model, num_speakers, separate_background):
     global PROGRESS_FILE
     PROGRESS_FILE = os.path.join(output_dir, "progress.json")
     Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -404,218 +550,196 @@ def run_dubbing(
     Path(segs_dir).mkdir(exist_ok=True)
 
     try:
-        # ── Step 1: probe & extract audio ──────────────────────────────────
-        update_progress("extracting", 3, "Extracting audio from video…")
-        info = get_video_info(input_path)
-        video_duration = float(info["format"]["duration"])
-        log(f"Duration: {video_duration:.1f}s")
+        # ── 1. Probe ────────────────────────────────────────────────────────
+        update_progress("extracting", 3, "Probing video…")
+        info = probe(input_path)
+        vid_dur = float(info["format"]["duration"])
+        log(f"Video duration: {vid_dur:.1f}s")
 
-        audio_16k = os.path.join(output_dir, "audio_16k.wav")
-        extract_audio_wav(input_path, audio_16k, sr=16000, mono=True)
-
-        bg_audio = None
+        # ── 2. Vocal separation ─────────────────────────────────────────────
+        update_progress("separating", 8,
+                        "Separating vocals from background music (demucs)…")
         if separate_background:
-            update_progress("extracting", 8, "Separating background music…")
-            bg_audio = os.path.join(output_dir, "background.wav")
-            try:
-                extract_background_audio(input_path, bg_audio)
-            except Exception as e:
-                log(f"Background separation failed: {e}")
-                bg_audio = None
+            vocals_16k, bg_path = separate_vocals_demucs(input_path, output_dir)
+        else:
+            vocals_16k = os.path.join(output_dir, "audio_16k.wav")
+            extract_audio(input_path, vocals_16k)
+            bg_path = None
 
-        # ── Step 2: transcribe Hindi ────────────────────────────────────────
-        update_progress("transcribing", 12, f"Transcribing Hindi speech (model: {whisper_model})…")
-        segments = transcribe(audio_16k, whisper_model)
+        if not vocals_16k or not os.path.exists(vocals_16k):
+            vocals_16k = os.path.join(output_dir, "audio_16k.wav")
+            extract_audio(input_path, vocals_16k)
 
+        # ── 3. Transcribe ───────────────────────────────────────────────────
+        update_progress("transcribing", 18,
+                        f"Transcribing Hindi speech — faster-whisper {whisper_model}…")
+        segments = transcribe(vocals_16k, whisper_model)
         if not segments:
-            raise RuntimeError("No speech detected. Is this a Hindi audio track?")
+            raise RuntimeError("No speech detected in video. Check that the video has a Hindi audio track.")
 
         with open(os.path.join(output_dir, "transcription.json"), "w", encoding="utf-8") as f:
             json.dump(segments, f, ensure_ascii=False, indent=2)
 
-        # ── Step 3: speaker detection ───────────────────────────────────────
-        update_progress("detecting_speakers", 28,
-                        f"Detecting speakers (target: {num_speakers})…")
-        speaker_labels = detect_speakers(audio_16k, segments, num_speakers)
+        # ── 4. Speaker detection ────────────────────────────────────────────
+        update_progress("detecting_speakers", 30,
+                        f"Detecting {num_speakers} speaker(s) with resemblyzer…")
+        labels = detect_speakers(vocals_16k, segments, num_speakers)
 
-        # ── Step 4: extract reference clips per speaker ─────────────────────
-        update_progress("extracting_refs", 38,
-                        "Extracting voice reference clips for cloning…")
-        ref_clips = extract_reference_clips(
-            audio_16k, segments, speaker_labels,
-            num_speakers, output_dir
-        )
+        # ── 5. Reference clips ──────────────────────────────────────────────
+        update_progress("extracting_voices", 38,
+                        "Extracting voice reference clips (noise-reduced)…")
+        ref_clips = extract_references(vocals_16k, segments, labels,
+                                       num_speakers, output_dir)
 
         # Build speaker manifest
-        actual_speakers = sorted(set(speaker_labels))
-        speakers_manifest = []
-        for sp_idx in actual_speakers:
-            ref = ref_clips.get(sp_idx, "")
-            rel = os.path.relpath(ref, output_dir) if ref else None
-            speakers_manifest.append({
-                "id": f"speaker_{sp_idx + 1}",
-                "label": f"Speaker {sp_idx + 1}",
-                "speakerIndex": sp_idx,
-                "voiceId": None,
-                "voiceName": "Cloned (original voice)",
+        all_sp = sorted(set(labels))
+        speakers = []
+        for sp in all_sp:
+            ref = ref_clips.get(sp, "")
+            speakers.append({
+                "id": f"speaker_{sp+1}",
+                "label": f"Speaker {sp+1}",
+                "speakerIndex": sp,
+                "voiceId": "clone",
+                "voiceName": "Cloned — original voice",
                 "refWav": ref,
-                "refWavRel": rel,
-                "sampleUrl": f"/api/jobs/{job_id}/speakers/speaker_{sp_idx + 1}/sample" if ref else None,
+                "refWavRel": os.path.relpath(ref, output_dir) if ref else None,
+                "sampleUrl": f"/api/jobs/{job_id}/speakers/speaker_{sp+1}/sample" if ref else None,
             })
-
         with open(os.path.join(output_dir, "speakers.json"), "w") as f:
-            json.dump(speakers_manifest, f, indent=2)
+            json.dump(speakers, f, indent=2)
 
-        # ── Step 5: translate ───────────────────────────────────────────────
-        update_progress("translating", 45, "Translating Hindi → English…")
-        hindi_texts = [s["text"] for s in segments]
-        english_texts = translate_batch(hindi_texts)
+        # ── 6. Translate ────────────────────────────────────────────────────
+        update_progress("translating", 44, "Translating Hindi → English…")
+        translated = translate_segments(segments)
 
-        translated = [
-            {"start": seg["start"], "end": seg["end"],
-             "text": en, "original": hi, "speaker": speaker_labels[i]}
-            for i, (seg, hi, en) in enumerate(zip(segments, hindi_texts, english_texts))
-        ]
-
+        for t, sp in zip(translated, labels):
+            t["speaker"] = sp
         with open(os.path.join(output_dir, "translation.json"), "w", encoding="utf-8") as f:
             json.dump(translated, f, ensure_ascii=False, indent=2)
 
-        # ── Step 6: voice-clone TTS ─────────────────────────────────────────
-        update_progress("cloning_voices", 55,
-                        "Cloning voices & generating English speech…")
-        tts_ok = []
+        # ── 7+8. TTS + time-stretch ─────────────────────────────────────────
+        update_progress("cloning_voices", 50,
+                        "Loading voice cloning model (ChatterBox / XTTS-v2)…")
 
-        # Pre-load XTTS once
-        xtts = None
-        try:
-            xtts = get_xtts()
-        except Exception as e:
-            log(f"XTTS unavailable ({e}); falling back to edge-tts")
+        # Pre-warm the best available TTS model
+        _load_chatterbox() or _load_xtts()
+
+        ready_segs = []
+        n_total = len(translated)
+        clone_count = 0
+        fallback_count = 0
 
         for i, seg in enumerate(translated):
-            text = seg["text"].strip()
+            text = seg["en"].strip()
             if not text:
                 continue
 
-            sp_idx = seg["speaker"]
-            ref = ref_clips.get(sp_idx)
-            out_wav = os.path.join(segs_dir, f"tts_{i:04d}.wav")
+            sp = seg["speaker"]
+            ref = ref_clips.get(sp)
+            orig_dur = seg["end"] - seg["start"]
 
-            pct = 55 + int(35 * (i / len(translated)))
-            update_progress("cloning_voices", pct,
-                            f"Generating segment {i + 1}/{len(translated)} "
-                            f"(Speaker {sp_idx + 1})…")
+            pct = 50 + int(35 * (i / max(n_total, 1)))
+            update_progress(
+                "cloning_voices", pct,
+                f"Segment {i+1}/{n_total} — Speaker {sp+1} "
+                f"({'cloning' if ref else 'edge-tts'})…"
+            )
 
-            if xtts and ref and os.path.exists(ref):
-                try:
-                    xtts.tts_to_file(
-                        text=text,
-                        speaker_wav=ref,
-                        language="en",
-                        file_path=out_wav,
-                    )
-                    if os.path.exists(out_wav) and os.path.getsize(out_wav) > 100:
-                        tts_ok.append({"start": seg["start"], "end": seg["end"],
-                                       "wav": out_wav, "speaker": sp_idx})
-                        continue
-                except Exception as e:
-                    log(f"XTTS segment {i} failed: {e}")
+            raw_wav  = os.path.join(segs_dir, f"raw_{i:04d}.wav")
+            final_wav = os.path.join(segs_dir, f"tts_{i:04d}.wav")
 
-            # Fallback: edge-tts
-            try:
-                import edge_tts, asyncio as aio
+            cloned = tts_clone_segment(text, ref, raw_wav, voice_role)
+            if cloned:
+                clone_count += 1
+            else:
+                fallback_count += 1
 
-                async def _edge(txt, voice, path):
-                    await edge_tts.Communicate(txt, voice).save(path)
+            if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
+                log(f"Skipping empty segment {i}")
+                continue
 
-                mp3 = out_wav.replace(".wav", ".mp3")
-                aio.run(_edge(text, voice_role, mp3))
-                subprocess.run(["ffmpeg", "-y", "-i", mp3, out_wav],
-                               capture_output=True, check=True, timeout=60)
-                if os.path.exists(out_wav):
-                    tts_ok.append({"start": seg["start"], "end": seg["end"],
-                                   "wav": out_wav, "speaker": sp_idx})
-            except Exception as e2:
-                log(f"Edge-TTS segment {i} also failed: {e2}")
+            # Time-stretch to fit original slot (crucial for lip-sync quality)
+            if orig_dur > 0.3:
+                time_stretch(raw_wav, final_wav, orig_dur)
+            else:
+                shutil.copy(raw_wav, final_wav)
 
-        log(f"Generated {len(tts_ok)} / {len(translated)} segments")
+            ready_segs.append({"start": seg["start"], "wav": final_wav})
 
-        # ── Step 7: assemble audio track ────────────────────────────────────
-        update_progress("assembling", 91, "Assembling final audio timeline…")
-        tts_audio = assemble_audio_track(tts_ok, video_duration, output_dir)
+        log(f"TTS done: {clone_count} cloned, {fallback_count} edge-tts fallback")
+
+        # ── 9. Assemble ─────────────────────────────────────────────────────
+        update_progress("assembling", 88, "Assembling dubbed audio timeline…")
+        tts_audio = assemble_timeline(ready_segs, vid_dur, output_dir)
 
         final_audio = os.path.join(output_dir, "final_audio.wav")
-        if separate_background and bg_audio and os.path.exists(bg_audio):
-            update_progress("assembling", 94, "Mixing with background music…")
-            mix_with_background(tts_audio, bg_audio, final_audio, video_duration)
+        if bg_path and os.path.exists(bg_path):
+            update_progress("assembling", 93, "Mixing dubbed speech with background music…")
+            try:
+                mix_background(tts_audio, bg_path, final_audio, vid_dur)
+            except Exception as e:
+                log(f"BG mix failed ({e}), using TTS-only audio")
+                shutil.copy(tts_audio, final_audio)
         else:
             shutil.copy(tts_audio, final_audio)
 
-        # ── Step 8: mux video ───────────────────────────────────────────────
+        # ── 10. Build final video ────────────────────────────────────────────
         update_progress("assembling", 97, "Encoding final dubbed video…")
         stem = Path(input_path).stem
         out_video = os.path.join(output_dir, f"dubbed_{stem}.mp4")
-        build_final_video(input_path, final_audio, out_video)
+        build_video(input_path, final_audio, out_video)
 
         if not os.path.exists(out_video) or os.path.getsize(out_video) < 1000:
-            raise RuntimeError("Output video missing or empty after mux")
+            raise RuntimeError("Output video missing or empty after encoding")
 
-        # ── Done ─────────────────────────────────────────────────────────
-        duration = 0.0
-        try:
-            r = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json",
-                                 "-show_format", out_video],
-                               capture_output=True, text=True, timeout=30)
-            duration = float(json.loads(r.stdout)["format"]["duration"])
-        except Exception:
-            pass
+        actual_dur = duration(out_video)
+        clone_mode = "ChatterBox / XTTS-v2 voice cloning" if clone_count else "edge-tts"
 
         with open(os.path.join(output_dir, "result.json"), "w") as f:
             json.dump({
                 "output_file": os.path.basename(out_video),
                 "output_path": out_video,
-                "duration": duration,
-                "segments": len(translated),
-                "speakers": len(actual_speakers),
+                "duration": actual_dur,
+                "segments_total": n_total,
+                "segments_cloned": clone_count,
+                "segments_fallback": fallback_count,
+                "tts_mode": clone_mode,
+                "speakers": len(all_sp),
             }, f, indent=2)
 
-        update_progress("completed", 100,
-                        f"Done! {len(tts_ok)} segments dubbed across "
-                        f"{len(actual_speakers)} cloned voice(s).")
+        update_progress(
+            "completed", 100,
+            f"Done! {clone_count}/{n_total} segments voice-cloned · "
+            f"{len(all_sp)} speaker(s) · {actual_dur:.0f}s video"
+        )
         log(f"Output: {out_video}")
 
     except Exception as e:
-        import traceback
         log(f"FATAL: {e}\n{traceback.format_exc()}")
-        update_progress("failed", 0, str(e))
+        update_progress("failed", 0, str(e)[:400])
         sys.exit(1)
 
 
-# ─── Entry point ──────────────────────────────────────────────────────────────
-
 if __name__ == "__main__":
     import argparse
-
-    p = argparse.ArgumentParser(description="Hindi→English video dubber with voice cloning")
+    p = argparse.ArgumentParser()
     p.add_argument("--job-id",       required=True)
     p.add_argument("--input",        required=True)
     p.add_argument("--output-dir",   required=True)
-    p.add_argument("--voice",        default="en-US-GuyNeural",
-                   help="Fallback Edge-TTS voice when cloning fails")
-    p.add_argument("--model",        default="base",
-                   help="Whisper model: tiny|base|small|medium|large-v3")
+    p.add_argument("--voice",        default="en-US-GuyNeural")
+    p.add_argument("--model",        default="large-v3")
     p.add_argument("--num-speakers", type=int, default=2)
     p.add_argument("--separate-bg",  action="store_true")
-
     args = p.parse_args()
-    log(f"Job {args.job_id} | voice={args.voice} model={args.model} speakers={args.num_speakers}")
 
+    log(f"Job {args.job_id} | model={args.model} speakers={args.num_speakers} voice={args.voice}")
     run_dubbing(
-        job_id        = args.job_id,
-        input_path    = args.input,
-        output_dir    = args.output_dir,
-        voice_role    = args.voice,
-        whisper_model = args.model,
-        num_speakers  = args.num_speakers,
-        separate_background = args.separate_bg,
+        job_id=args.job_id,
+        input_path=args.input,
+        output_dir=args.output_dir,
+        voice_role=args.voice,
+        whisper_model=args.model,
+        num_speakers=args.num_speakers,
+        separate_background=args.separate_bg,
     )
