@@ -10,6 +10,7 @@ import {
   useDeleteJob,
   getGetJobQueryKey,
   getGetJobSpeakersQueryKey,
+  getListVoicesQueryKey,
 } from "@workspace/api-client-react";
 import {
   ArrowLeft, Film, Settings2, Play, Pause, Download, Trash2, Loader2,
@@ -36,7 +37,7 @@ const PIPELINE_STAGES = [
   { key: "assembling",        label: "Assembly & Mix",      icon: Layers,      pct: [88,100] },
 ];
 
-function stageIcon(stage: string | undefined) {
+function stageIcon(stage: string | null | undefined) {
   const found = PIPELINE_STAGES.find(s => s.key === stage);
   if (!found) return <Loader2 className="w-7 h-7 animate-spin" />;
   const Icon = found.icon;
@@ -100,7 +101,9 @@ export default function JobDetail() {
     },
   });
 
-  const { data: voices } = useListVoices({ query: { staleTime: Infinity } });
+  const { data: voices } = useListVoices({
+    query: { staleTime: Infinity, queryKey: getListVoicesQueryKey() },
+  });
 
   const { data: speakers } = useGetJobSpeakers(id!, {
     query: {
@@ -292,6 +295,28 @@ export default function JobDetail() {
                   Hindi audio replaced with English voice-cloned speech.
                   Background music preserved at 20% volume.
                 </p>
+
+                {job.segmentsTotal ? (
+                  <div className="w-full max-w-xs mb-6 p-3.5 rounded-lg bg-background border border-emerald-500/20">
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="font-medium flex items-center gap-1.5">
+                        <Wand2 className="w-3.5 h-3.5 text-emerald-500" /> Actual voice cloned
+                      </span>
+                      <span className="font-bold text-emerald-500">
+                        {job.segmentsCloned}/{job.segmentsTotal} lines
+                      </span>
+                    </div>
+                    <Progress
+                      value={((job.segmentsCloned ?? 0) / job.segmentsTotal) * 100}
+                      className="h-1.5 mt-2"
+                    />
+                    <p className="text-[10px] text-muted-foreground mt-2">
+                      {job.segmentsFallback
+                        ? `${job.segmentsFallback} line(s) couldn't be cloned and used a generic voice instead.`
+                        : "Every line reused the original speaker's cloned voice — no generic voice was used."}
+                    </p>
+                  </div>
+                ) : null}
                 <Button size="lg" className="w-full max-w-xs gap-2 font-semibold" asChild>
                   <a href={job.resultUrl ?? "#"} download>
                     <Download className="w-5 h-5" /> Download Dubbed Video
@@ -409,7 +434,7 @@ export default function JobDetail() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs">Edge-TTS Fallback Voice</Label>
+                <Label className="text-xs">Emergency Fallback Voice</Label>
                 <Select
                   value={isPending ? voiceRole : (job.voiceRole ?? "en-US-GuyNeural")}
                   onChange={(e) => setVoiceRole(e.target.value)}
@@ -420,7 +445,8 @@ export default function JobDetail() {
                   ))}
                 </Select>
                 <p className="text-[10px] text-muted-foreground">
-                  Used only if voice-clone model hasn't loaded yet.
+                  Cloning the real speaker's voice is always attempted first for every line.
+                  This voice is only used on the rare line where cloning fails outright.
                 </p>
               </div>
 

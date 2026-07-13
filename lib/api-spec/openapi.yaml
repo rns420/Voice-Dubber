@@ -219,6 +219,14 @@ components:
           type: string
         separateBackground:
           type: boolean
+        segmentsTotal:
+          type: ["integer", "null"]
+        segmentsCloned:
+          type: ["integer", "null"]
+        segmentsFallback:
+          type: ["integer", "null"]
+        ttsMode:
+          type: ["string", "null"]
       required:
         - id
         - originalFilename
@@ -234,6 +242,10 @@ components:
         - voiceRole
         - whisperModel
         - separateBackground
+        - segmentsTotal
+        - segmentsCloned
+        - segmentsFallback
+        - ttsMode
 
     Speaker:
       type: object

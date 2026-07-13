@@ -69,6 +69,10 @@ function formatJob(row: typeof jobsTable.$inferSelect) {
     voiceRole: row.voiceRole,
     whisperModel: row.whisperModel,
     separateBackground: row.separateBackground,
+    segmentsTotal: row.segmentsTotal,
+    segmentsCloned: row.segmentsCloned,
+    segmentsFallback: row.segmentsFallback,
+    ttsMode: row.ttsMode,
   };
 }
 
@@ -94,12 +98,20 @@ async function syncJobProgress(jobId: string) {
 
   let resultPath: string | null = null;
   let duration: string | null = null;
+  let segmentsTotal: number | undefined;
+  let segmentsCloned: number | undefined;
+  let segmentsFallback: number | undefined;
+  let ttsMode: string | undefined;
 
   if (completed && fs.existsSync(resultFile)) {
     try {
       const result = JSON.parse(fs.readFileSync(resultFile, "utf-8"));
       resultPath = result.output_path;
       duration = String(result.duration || 0);
+      segmentsTotal = result.segments_total;
+      segmentsCloned = result.segments_cloned;
+      segmentsFallback = result.segments_fallback;
+      ttsMode = result.tts_mode;
     } catch { /* ignore */ }
   }
 
@@ -112,6 +124,10 @@ async function syncJobProgress(jobId: string) {
       message: prog.message,
       resultPath: resultPath ?? undefined,
       duration: duration ?? undefined,
+      segmentsTotal,
+      segmentsCloned,
+      segmentsFallback,
+      ttsMode,
       updatedAt: new Date(),
     })
     .where(eq(jobsTable.id, jobId));

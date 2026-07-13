@@ -36,7 +36,12 @@ The Node.js job runner auto-detects the venv python: if `.venv/bin/python` exist
 7. assembling — FFmpeg adelay timeline + optional background mix + video mux
 
 ## Fallback
-If XTTS unavailable (model not yet downloaded, OOM, etc.), each segment falls back to edge-tts with the user-selected default voice.
+Cloning order per segment is ChatterBox → XTTS-v2 → generic edge-tts voice (last resort only, with 2 retries per cloning engine before giving up). `result.json` records `segments_cloned` vs `segments_fallback` so the UI can show how many lines actually used the real speaker's voice.
+
+## Known-broken engine: XTTS-v2 import fails in this venv
+`TTS==0.22.0` (Coqui) imports `BeamSearchScorer` from `transformers`, which was removed in `transformers==5.2.0`. XTTS-v2 load always throws `ImportError` in this env — do not rely on it. ChatterBox (`chatterbox-tts`) works fine and is the verified primary cloning engine (~130s one-time model load, ~30s/segment on CPU). The worker caches the XTTS failure after the first attempt so it doesn't retry a doomed import every segment.
+**Why:** discovered by directly testing `TTS.api.TTS(...)` load in the venv — it downloaded the 1.9GB model then crashed on import, while ChatterBox loaded and cloned successfully in the same venv.
+**How to apply:** don't "fix" this by upgrading TTS/transformers without retesting both engines together — a version bump for one can silently break the other. If XTTS is needed again, pin `transformers` to a version that still exports `BeamSearchScorer` in a separate venv or resolve the compat shim first.
 
 ## Speaker reference clips
 Served at `/api/jobs/:id/speakers/:speakerId/sample` as audio/wav.

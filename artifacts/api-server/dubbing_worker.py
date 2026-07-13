@@ -369,9 +369,12 @@ def _load_chatterbox():
         return None
 
 _xtts_model = None
+_xtts_broken = False  # cache import/load failure so we don't retry a doomed model every segment
 
 def _load_xtts():
-    global _xtts_model
+    global _xtts_model, _xtts_broken
+    if _xtts_broken:
+        return None
     if _xtts_model is not None:
         return _xtts_model
     try:
@@ -382,38 +385,51 @@ def _load_xtts():
         log("XTTS-v2 ready")
         return _xtts_model
     except Exception as e:
-        log(f"XTTS-v2 unavailable: {e}")
+        log(f"XTTS-v2 unavailable, disabling for this job: {e}")
+        _xtts_broken = True
         return None
 
 def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
-                      fallback_voice: str = "en-US-GuyNeural") -> bool:
+                      fallback_voice: str = "en-US-GuyNeural", retries: int = 2) -> bool:
     """
-    Try voice cloning in order: ChatterBox → XTTS-v2 → edge-tts.
-    Returns True if clone succeeded, False if fell back to edge-tts.
+    Clone the ORIGINAL speaker's actual voice for this line, in order:
+    ChatterBox → XTTS-v2 → (last resort only) generic edge-tts voice.
+    Retries each cloning engine before giving up, so a transient failure
+    doesn't silently downgrade a segment to a generic voice.
+    Returns True if the real character's voice was cloned, False only if
+    every cloning attempt failed and we had to use a generic voice.
     """
-    # 1. ChatterBox
-    cb = _load_chatterbox()
-    if cb and ref_wav and os.path.exists(ref_wav):
-        try:
-            import torchaudio
-            wav = cb.generate(text, audio_prompt_path=ref_wav, exaggeration=0.5, cfg_weight=0.5)
-            torchaudio.save(out_wav, wav, cb.sr)
-            if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
-                return True
-        except Exception as e:
-            log(f"ChatterBox segment failed: {e}")
+    if not ref_wav or not os.path.exists(ref_wav):
+        log("No reference clip for this speaker — cannot clone, using generic voice")
+    else:
+        # 1. ChatterBox (primary cloning engine — verified working in this env)
+        cb = _load_chatterbox()
+        if cb:
+            for attempt in range(1, retries + 1):
+                try:
+                    import torchaudio
+                    wav = cb.generate(text, audio_prompt_path=ref_wav, exaggeration=0.5, cfg_weight=0.5)
+                    torchaudio.save(out_wav, wav, cb.sr)
+                    if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
+                        return True
+                    raise RuntimeError("empty output")
+                except Exception as e:
+                    log(f"ChatterBox clone attempt {attempt}/{retries} failed: {e}")
 
-    # 2. XTTS-v2
-    xtts = _load_xtts()
-    if xtts and ref_wav and os.path.exists(ref_wav):
-        try:
-            xtts.tts_to_file(text=text, speaker_wav=ref_wav, language="en", file_path=out_wav)
-            if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
-                return True
-        except Exception as e:
-            log(f"XTTS-v2 segment failed: {e}")
+        # 2. XTTS-v2 (secondary cloning engine)
+        xtts = _load_xtts()
+        if xtts:
+            for attempt in range(1, retries + 1):
+                try:
+                    xtts.tts_to_file(text=text, speaker_wav=ref_wav, language="en", file_path=out_wav)
+                    if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
+                        return True
+                    raise RuntimeError("empty output")
+                except Exception as e:
+                    log(f"XTTS-v2 clone attempt {attempt}/{retries} failed: {e}")
 
-    # 3. edge-tts fallback
+    # 3. Last resort only: generic edge-tts voice (both cloning engines failed)
+    log("All voice-cloning attempts failed for this segment — using generic fallback voice")
     try:
         import asyncio, edge_tts
         mp3 = out_wav + ".mp3"

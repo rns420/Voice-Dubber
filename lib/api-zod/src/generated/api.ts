@@ -33,7 +33,11 @@ export const ListJobsResponseItem = zod.object({
   "numSpeakers": zod.number(),
   "voiceRole": zod.string().nullable(),
   "whisperModel": zod.string(),
-  "separateBackground": zod.boolean()
+  "separateBackground": zod.boolean(),
+  "segmentsTotal": zod.number().nullable(),
+  "segmentsCloned": zod.number().nullable(),
+  "segmentsFallback": zod.number().nullable(),
+  "ttsMode": zod.string().nullable()
 })
 export const ListJobsResponse = zod.array(ListJobsResponseItem)
 
@@ -59,7 +63,11 @@ export const GetJobResponse = zod.object({
   "numSpeakers": zod.number(),
   "voiceRole": zod.string().nullable(),
   "whisperModel": zod.string(),
-  "separateBackground": zod.boolean()
+  "separateBackground": zod.boolean(),
+  "segmentsTotal": zod.number().nullable(),
+  "segmentsCloned": zod.number().nullable(),
+  "segmentsFallback": zod.number().nullable(),
+  "ttsMode": zod.string().nullable()
 })
 
 
@@ -141,7 +149,11 @@ export const StartJobResponse = zod.object({
   "numSpeakers": zod.number(),
   "voiceRole": zod.string().nullable(),
   "whisperModel": zod.string(),
-  "separateBackground": zod.boolean()
+  "separateBackground": zod.boolean(),
+  "segmentsTotal": zod.number().nullable(),
+  "segmentsCloned": zod.number().nullable(),
+  "segmentsFallback": zod.number().nullable(),
+  "ttsMode": zod.string().nullable()
 })
 
 

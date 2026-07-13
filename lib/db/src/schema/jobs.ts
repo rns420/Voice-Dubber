@@ -17,6 +17,10 @@ export const jobsTable = pgTable("dubbing_jobs", {
   whisperModel: text("whisper_model").notNull().default("base"),
   separateBackground: boolean("separate_background").notNull().default(true),
   speakersJson: text("speakers_json"),
+  segmentsTotal: integer("segments_total"),
+  segmentsCloned: integer("segments_cloned"),
+  segmentsFallback: integer("segments_fallback"),
+  ttsMode: text("tts_mode"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });

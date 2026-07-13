@@ -27,4 +27,12 @@ export interface Job {
   voiceRole: string | null;
   whisperModel: string;
   separateBackground: boolean;
+  /** @nullable */
+  segmentsTotal: number | null;
+  /** @nullable */
+  segmentsCloned: number | null;
+  /** @nullable */
+  segmentsFallback: number | null;
+  /** @nullable */
+  ttsMode: string | null;
 }
