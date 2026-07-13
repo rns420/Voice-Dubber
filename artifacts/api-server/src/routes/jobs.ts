@@ -341,7 +341,10 @@ router.post("/:id/start", async (req: Request, res: Response) => {
 
   // Spawn Python dubbing worker
   const workerScript = path.join(process.cwd(), "dubbing_worker.py");
-  const pythonCmd = process.env.PYTHON_BIN || "python3";
+  // Use the dedicated venv Python so torch/TTS/resemblyzer are available
+  const venvPython = path.join(process.cwd(), ".venv", "bin", "python");
+  const pythonCmd = process.env.PYTHON_BIN ||
+    (fs.existsSync(venvPython) ? venvPython : "python3");
 
   const args = [
     workerScript,
@@ -389,6 +392,33 @@ router.post("/:id/start", async (req: Request, res: Response) => {
   child.unref(); // Don't wait for child
 
   res.json(formatJob(updated));
+});
+
+// ─── GET /api/jobs/:id/speakers/:speakerId/sample ─────────────────────────
+router.get("/:id/speakers/:speakerId/sample", async (req: Request, res: Response) => {
+  const { id, speakerId } = AssignSpeakerVoiceParams.parse(req.params);
+
+  const [row] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+  if (!row) { res.status(404).json({ error: "Job not found" }); return; }
+
+  const speakersFile = path.join(JOBS_DIR, id, "speakers.json");
+  if (!fs.existsSync(speakersFile)) {
+    res.status(404).json({ error: "Speakers not yet detected" });
+    return;
+  }
+
+  let speakers: any[] = [];
+  try { speakers = JSON.parse(fs.readFileSync(speakersFile, "utf-8")); } catch { /* ignore */ }
+
+  const speaker = speakers.find((s) => s.id === speakerId);
+  if (!speaker?.refWav || !fs.existsSync(speaker.refWav)) {
+    res.status(404).json({ error: "Reference clip not found" });
+    return;
+  }
+
+  res.setHeader("Content-Type", "audio/wav");
+  res.setHeader("Content-Disposition", `inline; filename="${speakerId}_ref.wav"`);
+  fs.createReadStream(speaker.refWav).pipe(res);
 });
 
 // ─── GET /api/jobs/:id/result ──────────────────────────────────────────────

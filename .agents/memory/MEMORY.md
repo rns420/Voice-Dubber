@@ -1,0 +1,1 @@
+- [Voice cloning pipeline](voice-cloning-pipeline.md) — uses Coqui XTTS v2 + resemblyzer in .venv; NixOS blocks system pip so uv venv is required
