@@ -38,6 +38,11 @@ The Node.js job runner auto-detects the venv python: if `.venv/bin/python` exist
 ## Fallback
 Cloning order per segment is ChatterBox → XTTS-v2 → generic edge-tts voice (last resort only, with 2 retries per cloning engine before giving up). `result.json` records `segments_cloned` vs `segments_fallback` so the UI can show how many lines actually used the real speaker's voice.
 
+## Batched translation must verify segment count after split
+`deep_translator`/Google Translate can mangle a custom separator inserted between batched segments (drop it, alter spacing/punctuation around it, or merge short lines) — this silently produced an empty translated line that then skipped voice-cloning entirely for that segment, with no error raised anywhere.
+**Why:** found via an end-to-end test job — `segments_total` didn't match `segments_cloned + segments_fallback`, tracing back to a batch where the split delimiter count didn't match the input count.
+**How to apply:** after splitting a batch-translated response, always verify `len(parts) == len(input_batch)`; if not, retranslate that batch's segments individually rather than assuming positional alignment held.
+
 ## Known-broken engine: XTTS-v2 import fails in this venv
 `TTS==0.22.0` (Coqui) imports `BeamSearchScorer` from `transformers`, which was removed in `transformers==5.2.0`. XTTS-v2 load always throws `ImportError` in this env — do not rely on it. ChatterBox (`chatterbox-tts`) works fine and is the verified primary cloning engine (~130s one-time model load, ~30s/segment on CPU). The worker caches the XTTS failure after the first attempt so it doesn't retry a doomed import every segment.
 **Why:** discovered by directly testing `TTS.api.TTS(...)` load in the venv — it downloaded the 1.9GB model then crashed on import, while ChatterBox loaded and cloned successfully in the same venv.

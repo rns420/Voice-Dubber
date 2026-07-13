@@ -324,18 +324,29 @@ def translate_segments(segments: list) -> list[dict]:
 
     results = []
     batch, batch_idx = [], []
+    SEP = "\n[[SEG]]\n"
 
     def flush_batch():
         if not batch:
             return
-        combined = "\n||||\n".join(batch)
+        combined = SEP.join(batch)
+        parts = []
         try:
             en = _deep_translate(combined)
-            parts = en.split("||||")
+            parts = [p.strip() for p in en.split("[[SEG]]")]
         except Exception:
-            parts = batch
-        while len(parts) < len(batch):
-            parts.append("")
+            parts = []
+
+        # Google Translate can mangle the separator (drop it, alter spacing/
+        # punctuation around it, or merge short segments). If the split didn't
+        # yield exactly one part per input segment, batching is unreliable
+        # here — fall back to translating each segment individually rather
+        # than risk dropping/blanking a line silently.
+        if len(parts) != len(batch):
+            log(f"Batch translate separator mismatch ({len(parts)} parts for "
+                f"{len(batch)} segments) — retranslating individually")
+            parts = [_deep_translate(t).strip() for t in batch]
+
         for orig_i, en_text in zip(batch_idx, parts):
             results[orig_i]["en"] = en_text.strip()
         batch.clear(); batch_idx.clear()
