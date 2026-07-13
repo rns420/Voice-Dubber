@@ -317,8 +317,19 @@ export default function JobDetail() {
                     </p>
                   </div>
                 ) : null}
+
+                {job.resultUrl && (
+                  <video
+                    key={job.resultUrl}
+                    src={job.resultUrl}
+                    controls
+                    playsInline
+                    className="w-full max-w-md rounded-lg border border-emerald-500/20 bg-black mb-5"
+                  />
+                )}
+
                 <Button size="lg" className="w-full max-w-xs gap-2 font-semibold" asChild>
-                  <a href={job.resultUrl ?? "#"} download>
+                  <a href={`${job.resultUrl ?? "#"}?download=1`} download={`dubbed_${job.originalFilename}`}>
                     <Download className="w-5 h-5" /> Download Dubbed Video
                   </a>
                 </Button>

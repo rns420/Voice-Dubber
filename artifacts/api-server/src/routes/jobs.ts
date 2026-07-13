@@ -437,6 +437,36 @@ router.get("/:id/speakers/:speakerId/sample", async (req: Request, res: Response
   fs.createReadStream(speaker.refWav).pipe(res);
 });
 
+// Helper: stream a video file with HTTP Range support, so <video> elements
+// can preview/seek without downloading the whole file each time.
+function streamVideoWithRange(req: Request, res: Response, filePath: string, downloadFilename: string) {
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const range = req.headers.range;
+
+  // download=1 forces a Save As prompt; otherwise stream inline for <video> preview.
+  const disposition = req.query.download ? "attachment" : "inline";
+  res.setHeader("Content-Disposition", `${disposition}; filename="${downloadFilename}"`);
+  res.setHeader("Content-Type", "video/mp4");
+  res.setHeader("Accept-Ranges", "bytes");
+
+  if (!range) {
+    res.setHeader("Content-Length", fileSize);
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  const match = /bytes=(\d*)-(\d*)/.exec(range);
+  const start = match?.[1] ? parseInt(match[1], 10) : 0;
+  const end = match?.[2] ? parseInt(match[2], 10) : fileSize - 1;
+  const chunkSize = end - start + 1;
+
+  res.status(206);
+  res.setHeader("Content-Range", `bytes ${start}-${end}/${fileSize}`);
+  res.setHeader("Content-Length", chunkSize);
+  fs.createReadStream(filePath, { start, end }).pipe(res);
+}
+
 // ─── GET /api/jobs/:id/result ──────────────────────────────────────────────
 router.get("/:id/result", async (req: Request, res: Response) => {
   const { id } = GetJobParams.parse(req.params);
@@ -460,16 +490,11 @@ router.get("/:id/result", async (req: Request, res: Response) => {
       res.status(404).json({ error: "Result file not found on disk" });
       return;
     }
-    const resultPath = path.join(jobDir, files[0]);
-    res.setHeader("Content-Disposition", `attachment; filename="dubbed_${row.originalFilename}"`);
-    res.setHeader("Content-Type", "video/mp4");
-    fs.createReadStream(resultPath).pipe(res);
+    streamVideoWithRange(req, res, path.join(jobDir, files[0]), `dubbed_${row.originalFilename}`);
     return;
   }
 
-  res.setHeader("Content-Disposition", `attachment; filename="dubbed_${row.originalFilename}"`);
-  res.setHeader("Content-Type", "video/mp4");
-  fs.createReadStream(row.resultPath).pipe(res);
+  streamVideoWithRange(req, res, row.resultPath, `dubbed_${row.originalFilename}`);
 });
 
 export { router as jobsRouter };
