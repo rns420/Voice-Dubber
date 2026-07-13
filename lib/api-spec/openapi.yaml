@@ -3,20 +3,23 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Hindi to English Video Dubbing API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: jobs
+    description: Dubbing job management
+  - name: voices
+    description: Voice management
 paths:
   /healthz:
     get:
       operationId: healthCheck
       tags: [health]
       summary: Health check
-      description: Returns server health status
       responses:
         "200":
           description: Healthy
@@ -24,6 +27,156 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /jobs:
+    get:
+      operationId: listJobs
+      tags: [jobs]
+      summary: List all dubbing jobs
+      responses:
+        "200":
+          description: List of jobs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Job"
+
+  /jobs/{id}:
+    get:
+      operationId: getJob
+      tags: [jobs]
+      summary: Get job details and status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "404":
+          description: Job not found
+
+    delete:
+      operationId: deleteJob
+      tags: [jobs]
+      summary: Delete a job and its files
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+
+  /jobs/{id}/speakers:
+    get:
+      operationId: getJobSpeakers
+      tags: [jobs]
+      summary: Get detected speakers for a job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Speakers list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Speaker"
+
+  /jobs/{id}/speakers/{speakerId}/voice:
+    put:
+      operationId: assignSpeakerVoice
+      tags: [jobs]
+      summary: Assign a voice to a detected speaker
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: speakerId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VoiceAssignment"
+      responses:
+        "200":
+          description: Voice assigned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Speaker"
+
+  /jobs/{id}/start:
+    post:
+      operationId: startJob
+      tags: [jobs]
+      summary: Start the dubbing process
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JobStartInput"
+      responses:
+        "200":
+          description: Job started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Job"
+        "400":
+          description: Invalid request
+        "404":
+          description: Job not found
+
+  /voices:
+    get:
+      operationId: listVoices
+      tags: [voices]
+      summary: List available English TTS voices
+      responses:
+        "200":
+          description: List of voices
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Voice"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +187,123 @@ components:
       required:
         - status
 
+    Job:
+      type: object
+      properties:
+        id:
+          type: string
+        originalFilename:
+          type: string
+        status:
+          type: string
+          enum: [pending, processing, completed, failed]
+        stage:
+          type: ["string", "null"]
+        progress:
+          type: integer
+        message:
+          type: ["string", "null"]
+        resultUrl:
+          type: ["string", "null"]
+        duration:
+          type: ["number", "null"]
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+        numSpeakers:
+          type: integer
+        voiceRole:
+          type: ["string", "null"]
+        whisperModel:
+          type: string
+        separateBackground:
+          type: boolean
+      required:
+        - id
+        - originalFilename
+        - status
+        - stage
+        - progress
+        - message
+        - resultUrl
+        - duration
+        - createdAt
+        - updatedAt
+        - numSpeakers
+        - voiceRole
+        - whisperModel
+        - separateBackground
+
+    Speaker:
+      type: object
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        voiceId:
+          type: ["string", "null"]
+        voiceName:
+          type: ["string", "null"]
+        sampleUrl:
+          type: ["string", "null"]
+      required:
+        - id
+        - label
+        - voiceId
+        - voiceName
+        - sampleUrl
+
+    Voice:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        gender:
+          type: string
+        locale:
+          type: string
+        description:
+          type: string
+      required:
+        - id
+        - name
+        - gender
+        - locale
+        - description
+
+    VoiceAssignment:
+      type: object
+      properties:
+        voiceId:
+          type: string
+      required:
+        - voiceId
+
+    JobStartInput:
+      type: object
+      properties:
+        numSpeakers:
+          type: integer
+        voiceRole:
+          type: string
+        whisperModel:
+          type: string
+        separateBackground:
+          type: boolean
+      required:
+        - numSpeakers
+        - voiceRole
+        - whisperModel
+        - separateBackground
+
+    DeleteResult:
+      type: object
+      properties:
+        success:
+          type: boolean
+      required:
+        - success

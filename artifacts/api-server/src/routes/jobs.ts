@@ -1,0 +1,429 @@
+import { Router, Request, Response } from "express";
+import multer from "multer";
+import { v4 as uuidv4 } from "uuid";
+import path from "path";
+import fs from "fs";
+import { spawn } from "child_process";
+import { db } from "@workspace/db";
+import { jobsTable } from "@workspace/db";
+import { eq, desc } from "drizzle-orm";
+import { logger } from "../lib/logger";
+import {
+  GetJobParams,
+  DeleteJobParams,
+  GetJobSpeakersParams,
+  AssignSpeakerVoiceParams,
+  AssignSpeakerVoiceBody,
+  StartJobParams,
+  StartJobBody,
+} from "@workspace/api-zod";
+
+const router = Router();
+
+// Storage directories
+const UPLOADS_DIR = path.join(process.cwd(), "uploads");
+const JOBS_DIR = path.join(process.cwd(), "jobs");
+
+// Ensure directories exist
+[UPLOADS_DIR, JOBS_DIR].forEach((dir) => {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+});
+
+// Multer config: store video uploads
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname);
+    cb(null, `${uuidv4()}${ext}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 2 * 1024 * 1024 * 1024 }, // 2 GB
+  fileFilter: (_req, file, cb) => {
+    const allowed = [".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv"];
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (allowed.includes(ext)) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Unsupported format: ${ext}. Allowed: ${allowed.join(", ")}`));
+    }
+  },
+});
+
+// Helper: format job row to API shape
+function formatJob(row: typeof jobsTable.$inferSelect) {
+  return {
+    id: row.id,
+    originalFilename: row.originalFilename,
+    status: row.status as "pending" | "processing" | "completed" | "failed",
+    stage: row.stage,
+    progress: row.progress,
+    message: row.message,
+    resultUrl: row.status === "completed" ? `/api/jobs/${row.id}/result` : null,
+    duration: row.duration ? parseFloat(row.duration) : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    numSpeakers: row.numSpeakers,
+    voiceRole: row.voiceRole,
+    whisperModel: row.whisperModel,
+    separateBackground: row.separateBackground,
+  };
+}
+
+// Helper: read progress from job's progress.json
+function readProgress(jobId: string): { stage: string; percent: number; message: string } | null {
+  const progressFile = path.join(JOBS_DIR, jobId, "progress.json");
+  if (!fs.existsSync(progressFile)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(progressFile, "utf-8"));
+  } catch {
+    return null;
+  }
+}
+
+// Helper: sync progress file to DB
+async function syncJobProgress(jobId: string) {
+  const prog = readProgress(jobId);
+  if (!prog) return;
+
+  const resultFile = path.join(JOBS_DIR, jobId, "result.json");
+  const failed = prog.stage === "failed";
+  const completed = prog.stage === "completed" || fs.existsSync(resultFile);
+
+  let resultPath: string | null = null;
+  let duration: string | null = null;
+
+  if (completed && fs.existsSync(resultFile)) {
+    try {
+      const result = JSON.parse(fs.readFileSync(resultFile, "utf-8"));
+      resultPath = result.output_path;
+      duration = String(result.duration || 0);
+    } catch { /* ignore */ }
+  }
+
+  await db
+    .update(jobsTable)
+    .set({
+      status: failed ? "failed" : completed ? "completed" : "processing",
+      stage: prog.stage,
+      progress: prog.percent,
+      message: prog.message,
+      resultPath: resultPath ?? undefined,
+      duration: duration ?? undefined,
+      updatedAt: new Date(),
+    })
+    .where(eq(jobsTable.id, jobId));
+}
+
+// ─── POST /api/jobs/upload ─────────────────────────────────────────────────
+router.post("/upload", upload.single("video"), async (req: Request, res: Response) => {
+  if (!req.file) {
+    res.status(400).json({ error: "No video file uploaded" });
+    return;
+  }
+
+  const jobId = uuidv4();
+  const jobDir = path.join(JOBS_DIR, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  try {
+    const [row] = await db
+      .insert(jobsTable)
+      .values({
+        id: jobId,
+        originalFilename: req.file.originalname,
+        status: "pending",
+        inputPath: req.file.path,
+        numSpeakers: 2,
+        voiceRole: "en-US-GuyNeural",
+        whisperModel: "base",
+        separateBackground: true,
+      })
+      .returning();
+
+    logger.info({ jobId, file: req.file.originalname }, "Job created");
+    res.status(201).json(formatJob(row));
+  } catch (err) {
+    logger.error({ err }, "Failed to create job");
+    fs.unlinkSync(req.file.path);
+    res.status(500).json({ error: "Failed to create job" });
+  }
+});
+
+// ─── GET /api/jobs ─────────────────────────────────────────────────────────
+router.get("/", async (_req: Request, res: Response) => {
+  const rows = await db
+    .select()
+    .from(jobsTable)
+    .orderBy(desc(jobsTable.createdAt));
+
+  // Sync progress for active jobs
+  for (const row of rows) {
+    if (row.status === "processing") {
+      await syncJobProgress(row.id);
+    }
+  }
+
+  const updated = await db
+    .select()
+    .from(jobsTable)
+    .orderBy(desc(jobsTable.createdAt));
+
+  res.json(updated.map(formatJob));
+});
+
+// ─── GET /api/jobs/:id ─────────────────────────────────────────────────────
+router.get("/:id", async (req: Request, res: Response) => {
+  const { id } = GetJobParams.parse(req.params);
+
+  const [row] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+  if (!row) {
+    res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  // Sync progress for active jobs
+  if (row.status === "processing") {
+    await syncJobProgress(id);
+    const [updated] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+    res.json(formatJob(updated));
+    return;
+  }
+
+  res.json(formatJob(row));
+});
+
+// ─── DELETE /api/jobs/:id ──────────────────────────────────────────────────
+router.delete("/:id", async (req: Request, res: Response) => {
+  const { id } = DeleteJobParams.parse(req.params);
+
+  const [row] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+  if (!row) {
+    res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  // Cleanup files
+  if (row.inputPath && fs.existsSync(row.inputPath)) {
+    fs.unlinkSync(row.inputPath);
+  }
+  const jobDir = path.join(JOBS_DIR, id);
+  if (fs.existsSync(jobDir)) {
+    fs.rmSync(jobDir, { recursive: true, force: true });
+  }
+
+  await db.delete(jobsTable).where(eq(jobsTable.id, id));
+  res.json({ success: true });
+});
+
+// ─── GET /api/jobs/:id/speakers ────────────────────────────────────────────
+router.get("/:id/speakers", async (req: Request, res: Response) => {
+  const { id } = GetJobSpeakersParams.parse(req.params);
+
+  const [row] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+  if (!row) {
+    res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  // Try to read speakers from job output
+  const speakersFile = path.join(JOBS_DIR, id, "speakers.json");
+  if (fs.existsSync(speakersFile)) {
+    try {
+      const speakers = JSON.parse(fs.readFileSync(speakersFile, "utf-8"));
+      res.json(speakers.map((s: any) => ({
+        id: s.id,
+        label: s.label,
+        voiceId: s.voiceId || null,
+        voiceName: s.voiceName || null,
+        sampleUrl: s.sampleUrl || null,
+      })));
+      return;
+    } catch { /* fall through */ }
+  }
+
+  // Return stored speakers JSON if available
+  if (row.speakersJson) {
+    try {
+      res.json(JSON.parse(row.speakersJson));
+      return;
+    } catch { /* fall through */ }
+  }
+
+  // Default: return placeholder speakers
+  const speakers = Array.from({ length: row.numSpeakers }, (_, i) => ({
+    id: `speaker_${i + 1}`,
+    label: `Speaker ${i + 1}`,
+    voiceId: null,
+    voiceName: null,
+    sampleUrl: null,
+  }));
+  res.json(speakers);
+});
+
+// ─── PUT /api/jobs/:id/speakers/:speakerId/voice ───────────────────────────
+router.put("/:id/speakers/:speakerId/voice", async (req: Request, res: Response) => {
+  const { id, speakerId } = AssignSpeakerVoiceParams.parse(req.params);
+  const { voiceId } = AssignSpeakerVoiceBody.parse(req.body);
+
+  const [row] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+  if (!row) {
+    res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  // Update speaker in speakers.json file
+  const speakersFile = path.join(JOBS_DIR, id, "speakers.json");
+  let speakers: any[] = [];
+  if (fs.existsSync(speakersFile)) {
+    try {
+      speakers = JSON.parse(fs.readFileSync(speakersFile, "utf-8"));
+    } catch { /* ignore */ }
+  }
+
+  let updated = speakers.find((s) => s.id === speakerId);
+  if (!updated) {
+    // Create if not found
+    updated = { id: speakerId, label: speakerId, voiceId: null, voiceName: null, sampleUrl: null };
+    speakers.push(updated);
+  }
+  updated.voiceId = voiceId;
+  updated.voiceName = voiceId;
+
+  fs.writeFileSync(speakersFile, JSON.stringify(speakers, null, 2));
+
+  res.json({
+    id: updated.id,
+    label: updated.label,
+    voiceId: updated.voiceId,
+    voiceName: updated.voiceName,
+    sampleUrl: updated.sampleUrl ?? null,
+  });
+});
+
+// ─── POST /api/jobs/:id/start ──────────────────────────────────────────────
+router.post("/:id/start", async (req: Request, res: Response) => {
+  const { id } = StartJobParams.parse(req.params);
+  const body = StartJobBody.parse(req.body);
+
+  const [row] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+  if (!row) {
+    res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  if (row.status === "processing") {
+    res.status(400).json({ error: "Job is already processing" });
+    return;
+  }
+
+  const jobDir = path.join(JOBS_DIR, id);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  // Update job config
+  const [updated] = await db
+    .update(jobsTable)
+    .set({
+      status: "processing",
+      stage: "starting",
+      progress: 0,
+      message: "Starting dubbing pipeline...",
+      numSpeakers: body.numSpeakers,
+      voiceRole: body.voiceRole,
+      whisperModel: body.whisperModel,
+      separateBackground: body.separateBackground,
+      updatedAt: new Date(),
+    })
+    .where(eq(jobsTable.id, id))
+    .returning();
+
+  // Spawn Python dubbing worker
+  const workerScript = path.join(process.cwd(), "dubbing_worker.py");
+  const pythonCmd = process.env.PYTHON_BIN || "python3";
+
+  const args = [
+    workerScript,
+    "--job-id", id,
+    "--input", row.inputPath,
+    "--output-dir", jobDir,
+    "--voice", body.voiceRole,
+    "--model", body.whisperModel,
+    "--num-speakers", String(body.numSpeakers),
+  ];
+
+  if (body.separateBackground) {
+    args.push("--separate-bg");
+  }
+
+  logger.info({ jobId: id, args }, "Spawning dubbing worker");
+
+  const child = spawn(pythonCmd, args, {
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env },
+  });
+
+  child.stdout?.on("data", (data) => {
+    logger.info({ jobId: id }, `[worker] ${data.toString().trim()}`);
+  });
+
+  child.stderr?.on("data", (data) => {
+    logger.warn({ jobId: id }, `[worker stderr] ${data.toString().trim()}`);
+  });
+
+  child.on("exit", async (code) => {
+    logger.info({ jobId: id, code }, "Worker process exited");
+    if (code !== 0) {
+      const prog = readProgress(id);
+      await db.update(jobsTable).set({
+        status: "failed",
+        stage: "failed",
+        message: prog?.message || "Worker process failed",
+        updatedAt: new Date(),
+      }).where(eq(jobsTable.id, id));
+    }
+  });
+
+  child.unref(); // Don't wait for child
+
+  res.json(formatJob(updated));
+});
+
+// ─── GET /api/jobs/:id/result ──────────────────────────────────────────────
+router.get("/:id/result", async (req: Request, res: Response) => {
+  const { id } = GetJobParams.parse(req.params);
+
+  const [row] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+  if (!row) {
+    res.status(404).json({ error: "Job not found" });
+    return;
+  }
+
+  if (row.status !== "completed" || !row.resultPath) {
+    res.status(404).json({ error: "Result not available" });
+    return;
+  }
+
+  if (!fs.existsSync(row.resultPath)) {
+    // Try to find in job dir
+    const jobDir = path.join(JOBS_DIR, id);
+    const files = fs.readdirSync(jobDir).filter((f) => f.endsWith(".mp4"));
+    if (files.length === 0) {
+      res.status(404).json({ error: "Result file not found on disk" });
+      return;
+    }
+    const resultPath = path.join(jobDir, files[0]);
+    res.setHeader("Content-Disposition", `attachment; filename="dubbed_${row.originalFilename}"`);
+    res.setHeader("Content-Type", "video/mp4");
+    fs.createReadStream(resultPath).pipe(res);
+    return;
+  }
+
+  res.setHeader("Content-Disposition", `attachment; filename="dubbed_${row.originalFilename}"`);
+  res.setHeader("Content-Type", "video/mp4");
+  fs.createReadStream(row.resultPath).pipe(res);
+});
+
+export { router as jobsRouter };

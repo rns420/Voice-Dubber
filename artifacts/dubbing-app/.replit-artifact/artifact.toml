@@ -1,0 +1,27 @@
+kind = "web"
+previewPath = "/"
+title = "Hindi → English Video Dubber"
+version = "1.0.0"
+id = "artifacts/dubbing-app"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 22895
+
+[services.development]
+run = "pnpm --filter @workspace/dubbing-app run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/dubbing-app", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/dubbing-app/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "22895"
+BASE_PATH = "/"
