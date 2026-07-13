@@ -400,6 +400,46 @@ def _load_xtts():
         _xtts_broken = True
         return None
 
+# A diverse pool used to give each detected character their own distinct
+# emergency-fallback voice (only used on segments where cloning fails outright).
+DEFAULT_FALLBACK_VOICES = [
+    "en-US-GuyNeural", "en-US-AriaNeural", "en-US-DavisNeural", "en-US-JennyNeural",
+    "en-GB-RyanNeural", "en-US-AmberNeural", "en-AU-WilliamNeural", "en-IN-NeerjaNeural",
+    "en-US-ChristopherNeural", "en-GB-SoniaNeural", "en-US-MonicaNeural", "en-CA-LiamNeural",
+]
+
+def resolve_fallback_voices(output_dir: str, speaker_ids: list[int], default_voice: str) -> dict[int, str]:
+    """
+    Give every detected character their own distinct fallback voice, so if
+    cloning fails on a line, Character 1 and Character 2 still don't collapse
+    into the same generic narrator voice. Speaker 0 gets the user's chosen
+    default voice; other speakers cycle through the rest of the pool.
+    Re-dubs reuse any voice a user hand-picked per speaker via the UI.
+    """
+    existing: dict[int, str] = {}
+    speakers_file = os.path.join(output_dir, "speakers.json")
+    if os.path.exists(speakers_file):
+        try:
+            for s in json.load(open(speakers_file)):
+                idx, vid = s.get("speakerIndex"), s.get("voiceId")
+                if idx is not None and vid and vid != "clone":
+                    existing[idx] = vid
+        except Exception:
+            pass
+
+    pool = [v for v in DEFAULT_FALLBACK_VOICES if v != default_voice] or DEFAULT_FALLBACK_VOICES
+    result: dict[int, str] = {}
+    pool_i = 0
+    for pos, sp in enumerate(speaker_ids):
+        if sp in existing:
+            result[sp] = existing[sp]
+        elif pos == 0:
+            result[sp] = default_voice
+        else:
+            result[sp] = pool[pool_i % len(pool)]
+            pool_i += 1
+    return result
+
 def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
                       fallback_voice: str = "en-US-GuyNeural", retries: int = 2) -> bool:
     """
@@ -618,8 +658,10 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         ref_clips = extract_references(vocals_16k, segments, labels,
                                        num_speakers, output_dir)
 
-        # Build speaker manifest
+        # Build speaker manifest — every character gets their own cloned voice
+        # (primary) plus their own distinct fallback voice (last resort only).
         all_sp = sorted(set(labels))
+        fallback_voices = resolve_fallback_voices(output_dir, all_sp, voice_role)
         speakers = []
         for sp in all_sp:
             ref = ref_clips.get(sp, "")
@@ -627,14 +669,15 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
                 "id": f"speaker_{sp+1}",
                 "label": f"Speaker {sp+1}",
                 "speakerIndex": sp,
-                "voiceId": "clone",
-                "voiceName": "Cloned — original voice",
+                "voiceId": fallback_voices.get(sp, voice_role),
+                "voiceName": fallback_voices.get(sp, voice_role),
                 "refWav": ref,
                 "refWavRel": os.path.relpath(ref, output_dir) if ref else None,
                 "sampleUrl": f"/api/jobs/{job_id}/speakers/speaker_{sp+1}/sample" if ref else None,
             })
         with open(os.path.join(output_dir, "speakers.json"), "w") as f:
             json.dump(speakers, f, indent=2)
+        log(f"Speakers: {len(all_sp)} character(s), fallback voices: {fallback_voices}")
 
         # ── 6. Translate ────────────────────────────────────────────────────
         update_progress("translating", 44, "Translating Hindi → English…")
@@ -676,7 +719,7 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
             raw_wav  = os.path.join(segs_dir, f"raw_{i:04d}.wav")
             final_wav = os.path.join(segs_dir, f"tts_{i:04d}.wav")
 
-            cloned = tts_clone_segment(text, ref, raw_wav, voice_role)
+            cloned = tts_clone_segment(text, ref, raw_wav, fallback_voices.get(sp, voice_role))
             if cloned:
                 clone_count += 1
             else:
