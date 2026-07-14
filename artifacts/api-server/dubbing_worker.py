@@ -325,6 +325,36 @@ def _run_whisper(model, audio, vad_filter: bool, vad_parameters: dict | None = N
         kwargs["vad_filter"] = False
     return model.transcribe(audio, **kwargs)
 
+def _run_whisper_safe(model, audio, vad_filter: bool,
+                      vad_parameters: dict | None = None,
+                      timeout_s: float = 300.0):
+    """
+    Wrapper around _run_whisper that fully consumes the lazy segment generator
+    inside a worker thread and returns a plain list.  faster-whisper yields
+    segments one per ~30s internal decode window; if whisper stalls on a noisy
+    or ambiguous window the generator's __next__ blocks indefinitely.  Running
+    the collection in a thread lets us impose a hard timeout so a single bad
+    chunk cannot freeze the entire transcription stage.
+
+    Returns (segments_list, info) or ([], None) on timeout/error.
+    """
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FTE
+
+    def _collect():
+        segs_gen, info = _run_whisper(model, audio, vad_filter=vad_filter,
+                                      vad_parameters=vad_parameters)
+        return list(segs_gen), info   # consume generator — each next() may block
+
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(_collect)
+        try:
+            return fut.result(timeout=timeout_s)
+        except _FTE:
+            log(f"Whisper chunk timed out after {timeout_s:.0f}s — skipping this chunk")
+            return [], None
+        except Exception:
+            raise
+
 # ── Groq AI fallback (used when vocals/background separation still leaves
 # music mixed into the track Whisper has to transcribe) ────────────────────
 _GROQ_WARNED = False
@@ -631,8 +661,15 @@ def transcribe(audio_path: str, model_name: str = "large-v3",
     for c_start, c_end in chunks:
         si, ei = int(c_start * sr), int(c_end * sr)
         clip = wav[si:ei] if len(chunks) > 1 else audio_path
-        segs, info = _run_whisper(model, clip, vad_filter=True, vad_parameters=vad_params)
-        for s in segs:
+        # Use the safe wrapper: collects the lazy generator in a thread so a
+        # stalled decode window can't freeze the pipeline indefinitely.
+        chunk_dur = c_end - c_start
+        chunk_timeout = max(300.0, chunk_dur * 6)   # generous: 6× real-time
+        segs_list, _info = _run_whisper_safe(
+            model, clip, vad_filter=True,
+            vad_parameters=vad_params, timeout_s=chunk_timeout,
+        )
+        for s in segs_list:
             text = s.text.strip()
             if not text:
                 continue
@@ -667,8 +704,11 @@ def transcribe(audio_path: str, model_name: str = "large-v3",
                 continue
             recovered = []
             try:
-                sub_segs, _ = _run_whisper(model, clip, vad_filter=False)
-                for s in sub_segs:
+                gap_timeout = max(120.0, (seg_e - seg_s) * 8)
+                sub_segs_list, _ = _run_whisper_safe(
+                    model, clip, vad_filter=False, timeout_s=gap_timeout,
+                )
+                for s in sub_segs_list:
                     text = s.text.strip()
                     if not text:
                         continue
@@ -962,62 +1002,72 @@ def translate_segments(segments: list) -> list[dict]:
     return results
 
 # ── Stage 7: TTS with voice cloning ─────────────────────────────────────────
-# Each worker thread gets its OWN model instance so all clips can generate
-# speech simultaneously with no lock.  _model_init_lock only serialises the
-# one-time per-thread load so multiple threads don't hit the disk/download at
-# the exact same moment; once loaded, inference is fully parallel.
+# ONE shared model instance per job — loaded once in the main thread, then
+# accessed from all clip-worker threads through a single inference lock.
+#
+# Why not per-thread models?
+#   ChatterBox / XTTS-v2 each weigh 2-4 GB.  Loading N copies sequentially
+#   through _model_init_lock takes N × 5-10 min and stacks RAM — exactly the
+#   "pipeline hangs for 20+ minutes during cloning_voices" symptom users see.
+#   A single shared instance with an inference lock is both faster to start
+#   and uses less peak memory.
+#
+# Parallelism is still meaningful: FFmpeg rubberband-stretch and clip-mix
+# subprocesses are lock-free OS processes; they run fully in parallel across
+# all worker threads while TTS is running for the current segment.
 import threading as _threading_module
-_thread_local    = _threading_module.local()
-_model_init_lock = _threading_module.Lock()
-_xtts_broken     = False   # set True globally the first time XTTS fails to load
+_model_load_lock    = _threading_module.Lock()   # serialises model download/load
+_tts_inference_lock = _threading_module.Lock()   # serialises inference (memory)
+_chatterbox_global  = None   # shared instance, set once before the worker pool
+_xtts_global        = None
+_xtts_broken        = False  # set True globally on first XTTS load failure
 
-def _load_chatterbox():
-    """Return this thread's own ChatterboxTTS instance, loading it if needed."""
-    if getattr(_thread_local, "chatterbox", None) is not None:
-        return _thread_local.chatterbox
-    with _model_init_lock:
-        # Double-check after acquiring lock (another thread may have raced here)
-        if getattr(_thread_local, "chatterbox", None) is not None:
-            return _thread_local.chatterbox
+def _get_chatterbox():
+    """Return (or lazily load) the ONE shared ChatterboxTTS instance."""
+    global _chatterbox_global
+    if _chatterbox_global is not None:
+        return _chatterbox_global
+    with _model_load_lock:
+        if _chatterbox_global is not None:   # another thread loaded it while we waited
+            return _chatterbox_global
         try:
             from chatterbox.tts import ChatterboxTTS
-            log(f"[thread {_threading_module.current_thread().name}] "
-                "Loading ChatterBox TTS…")
-            _thread_local.chatterbox = ChatterboxTTS.from_pretrained(device=_DEVICE)
-            log(f"[thread {_threading_module.current_thread().name}] ChatterBox ready")
-            return _thread_local.chatterbox
+            log("Loading ChatterBox TTS (shared instance)…")
+            _chatterbox_global = ChatterboxTTS.from_pretrained(device=_DEVICE)
+            log("ChatterBox ready")
+            return _chatterbox_global
         except Exception as e:
             log(f"ChatterBox unavailable: {e}")
-            _thread_local.chatterbox = None
             return None
 
-def _load_xtts():
-    """Return this thread's own XTTS-v2 instance, loading it if needed."""
-    global _xtts_broken
+# Keep _load_chatterbox/_load_xtts as aliases so any other call-sites still work
+_load_chatterbox = _get_chatterbox
+
+def _get_xtts():
+    """Return (or lazily load) the ONE shared XTTS-v2 instance."""
+    global _xtts_global, _xtts_broken
     if _xtts_broken:
         return None
-    if getattr(_thread_local, "xtts", None) is not None:
-        return _thread_local.xtts
-    with _model_init_lock:
-        if _xtts_broken:
-            return None
-        if getattr(_thread_local, "xtts", None) is not None:
-            return _thread_local.xtts
+    if _xtts_global is not None:
+        return _xtts_global
+    with _model_load_lock:
+        if _xtts_broken or _xtts_global is not None:
+            return _xtts_global
         try:
             os.environ.setdefault("COQUI_TOS_AGREED", "1")
             from TTS.api import TTS as CoquiTTS
-            log(f"[thread {_threading_module.current_thread().name}] "
-                "Loading Coqui XTTS-v2…")
-            _thread_local.xtts = CoquiTTS(
+            log("Loading Coqui XTTS-v2 (shared instance)…")
+            _xtts_global = CoquiTTS(
                 "tts_models/multilingual/multi-dataset/xtts_v2", gpu=False
             )
-            log(f"[thread {_threading_module.current_thread().name}] XTTS-v2 ready")
-            return _thread_local.xtts
+            log("XTTS-v2 ready")
+            return _xtts_global
         except Exception as e:
             log(f"XTTS-v2 unavailable, disabling for this job: {e}")
             _xtts_broken = True
-            _thread_local.xtts = None
             return None
+
+_load_xtts = _get_xtts
 
 # A diverse pool used to give each detected character their own distinct
 # emergency-fallback voice (only used on segments where cloning fails outright).
@@ -1059,6 +1109,8 @@ def resolve_fallback_voices(output_dir: str, speaker_ids: list[int], default_voi
             pool_i += 1
     return result
 
+_TTS_INFERENCE_TIMEOUT = 180   # seconds — per-segment; prevents runaway generation
+
 def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
                       fallback_voice: str = "en-US-GuyNeural", retries: int = 2) -> bool:
     """
@@ -1068,18 +1120,44 @@ def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
     doesn't silently downgrade a segment to a generic voice.
     Returns True if the real character's voice was cloned, False only if
     every cloning attempt failed and we had to use a generic voice.
+
+    All calls go through _tts_inference_lock so two worker threads never
+    run inference simultaneously on the shared model (memory constraint).
+    A per-segment timeout prevents a stuck inference from freezing the job.
     """
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FTE
+
+    # Guard against runaway generation on very long segments (e.g. a
+    # transcription error that joins many lines into one).
+    text = text[:400].strip()
+    if not text:
+        return False
+
     if not ref_wav or not os.path.exists(ref_wav):
         log("No reference clip for this speaker — cannot clone, using generic voice")
     else:
         # 1. ChatterBox (primary cloning engine — verified working in this env)
-        cb = _load_chatterbox()
+        cb = _get_chatterbox()
         if cb:
             for attempt in range(1, retries + 1):
                 try:
                     import torchaudio
-                    wav = cb.generate(text, audio_prompt_path=ref_wav, exaggeration=0.5, cfg_weight=0.5)
-                    torchaudio.save(out_wav, wav, cb.sr)
+                    # Run inference in a sub-thread so we can impose a hard
+                    # timeout.  The inference lock is acquired *inside* the
+                    # sub-thread so the lock is released if we abandon the fut.
+                    def _cb_infer():
+                        with _tts_inference_lock:
+                            return cb.generate(text, audio_prompt_path=ref_wav,
+                                               exaggeration=0.5, cfg_weight=0.5)
+                    with ThreadPoolExecutor(max_workers=1) as _ex:
+                        _fut = _ex.submit(_cb_infer)
+                        try:
+                            wav_out = _fut.result(timeout=_TTS_INFERENCE_TIMEOUT)
+                        except _FTE:
+                            raise RuntimeError(
+                                f"ChatterBox inference exceeded {_TTS_INFERENCE_TIMEOUT}s"
+                            )
+                    torchaudio.save(out_wav, wav_out, cb.sr)
                     if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
                         return True
                     raise RuntimeError("empty output")
@@ -1087,11 +1165,22 @@ def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
                     log(f"ChatterBox clone attempt {attempt}/{retries} failed: {e}")
 
         # 2. XTTS-v2 (secondary cloning engine)
-        xtts = _load_xtts()
+        xtts = _get_xtts()
         if xtts:
             for attempt in range(1, retries + 1):
                 try:
-                    xtts.tts_to_file(text=text, speaker_wav=ref_wav, language="en", file_path=out_wav)
+                    def _xtts_infer():
+                        with _tts_inference_lock:
+                            xtts.tts_to_file(text=text, speaker_wav=ref_wav,
+                                             language="en", file_path=out_wav)
+                    with ThreadPoolExecutor(max_workers=1) as _ex:
+                        _fut = _ex.submit(_xtts_infer)
+                        try:
+                            _fut.result(timeout=_TTS_INFERENCE_TIMEOUT)
+                        except _FTE:
+                            raise RuntimeError(
+                                f"XTTS-v2 inference exceeded {_TTS_INFERENCE_TIMEOUT}s"
+                            )
                     if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
                         return True
                     raise RuntimeError("empty output")
@@ -1102,9 +1191,16 @@ def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
     log("All voice-cloning attempts failed for this segment — using generic fallback voice")
     try:
         import asyncio, edge_tts
+
+        async def _edge_tts_save(txt, voice, path, timeout=45):
+            await asyncio.wait_for(
+                edge_tts.Communicate(txt, voice).save(path),
+                timeout=timeout,
+            )
+
         mp3 = out_wav + ".mp3"
-        asyncio.run(edge_tts.Communicate(text, fallback_voice).save(mp3))
-        ffrun("-i", mp3, "-ar", "22050", "-ac", "1", out_wav)
+        asyncio.run(_edge_tts_save(text, fallback_voice, mp3))
+        ffrun("-i", mp3, "-ar", "22050", "-ac", "1", out_wav, timeout=60)
         try: os.remove(mp3)
         except Exception: pass
         return False
@@ -1503,11 +1599,13 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         #         naturally and stretch ratios stay near 1×.
         #
         # STEP B  Process every clip in parallel with a ThreadPoolExecutor.
-        #         • Every worker thread has its OWN TTS model instance
-        #           (thread-local via _thread_local).  No lock — all clips
-        #           generate speech at the same time.
+        #         • ONE shared TTS model loaded in the main thread.
+        #           _tts_inference_lock inside tts_clone_segment serialises
+        #           inference (memory constraint); a per-segment timeout
+        #           (180s) prevents a stuck inference freezing the job.
         #         • FFmpeg time-stretch and mix subprocesses are independent
-        #           OS processes — they run fully in parallel across workers.
+        #           OS processes — they run fully in parallel across workers,
+        #           overlapping with TTS for other clips.
         #         • If a clip fails entirely, only that clip falls back to
         #           the original Hindi audio; the rest of the video is fine.
         #
@@ -1564,25 +1662,13 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
             TTS → time-stretch → mix for every segment in this clip.
             Returns the path to the assembled clip WAV.
 
-            Each thread owns its OWN TTS model instance (loaded on first call
-            via _load_chatterbox/_load_xtts into thread-local storage).
-            _model_init_lock inside those loaders serialises the one-time
-            disk/download — once loaded inference is fully lock-free so all
-            clips generate speech simultaneously.
-            FFmpeg stretch + mix subprocesses are also fully parallel.
+            TTS inference is serialised via _tts_inference_lock (inside
+            tts_clone_segment) so the shared model is never called from two
+            threads simultaneously — memory constraint.  FFmpeg rubberband-
+            stretch and clip-mix subprocesses are independent OS processes
+            and run fully in parallel across all worker threads.
             """
             nonlocal clone_count, fallback_count
-
-            # Preload this thread's TTS model before processing any segments.
-            # _model_init_lock inside _load_chatterbox/_load_xtts means only
-            # one thread hits disk at a time; after the first call per thread
-            # the model is cached in _thread_local and this returns instantly.
-            try:
-                import torch as _t
-                _t.set_num_threads(1)   # prevent per-thread BLAS fan-out fighting
-            except Exception:
-                pass
-            _load_chatterbox() or _load_xtts()
 
             clip_start = clip_segs[0]["start"]
             clip_end   = clip_segs[-1]["end"]
