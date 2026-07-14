@@ -108,11 +108,25 @@ def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str |
 
         log("Running demucs separation (CPU — may take a few minutes)…")
         with torch.no_grad():
-            # segment=8 bounds demucs to processing 8s chunks at a time so peak
-            # memory stays roughly constant regardless of video length, instead
-            # of scaling with the full clip duration (a real risk of OOM-killing
+            # Bound demucs to processing short chunks at a time so peak memory
+            # stays roughly constant regardless of video length, instead of
+            # scaling with the full clip duration (a real risk of OOM-killing
             # the worker on long videos in this memory-constrained container).
-            sources = apply_model(model, wav_tensor, device="cpu", progress=False, segment=8)[0]
+            #
+            # IMPORTANT: htdemucs's transformer branch reshapes each chunk
+            # against a fixed internal `training_length` derived from the
+            # model's own default segment (7.8s @ 44.1kHz = 343980 samples).
+            # Passing an arbitrary segment length here (e.g. 8s) produces a
+            # chunk whose padded sample count doesn't match that fixed
+            # constant, and htdemucs.forward()'s `xt.view(B, S, -1,
+            # training_length)` crashes with a reshape error on every run —
+            # this was firing unconditionally, silently forcing every job
+            # onto the much lower-quality FFmpeg phase-cancel fallback, which
+            # leaves background music mixed into the "vocals" track that
+            # Whisper transcribes on and made real dialogue harder to detect
+            # confidently. Use the model's own default segment length so the
+            # chunk size always matches what the model was built for.
+            sources = apply_model(model, wav_tensor, device="cpu", progress=False, segment=7.8)[0]
         # sources shape: (4, 2, T) — stems: drums, bass, other, vocals
         stem_names = model.sources
         vocals_idx = stem_names.index("vocals")
@@ -165,45 +179,163 @@ def _fallback_separate(video: str, work_dir: str) -> tuple[str | None, str | Non
         return vocals_16k, None
 
 # ── Stage 3: ASR (faster-whisper) ───────────────────────────────────────────
+_DECODE_KWARGS = dict(
+    language="hi",
+    # Greedy decoding (beam_size=1) is several times faster than the
+    # default beam_size=5 with only a small accuracy trade-off — worth it
+    # for "max speed" on a large model. condition_on_previous_text=True
+    # was tried to improve continuity but caused repeated multi-minute
+    # decoder stalls right after a long/ambiguous segment — keep it False.
+    beam_size=1,
+    best_of=1,
+    condition_on_previous_text=False,
+    # Lower than the 0.6 default. Whisper's own no-speech heuristic — run
+    # once per ~30s internal decode window — was found to occasionally
+    # classify an entire window of real (quiet/overlapping/noisy) speech as
+    # "no speech" and skip it wholesale, silently dropping whole lines of
+    # dialogue. Loosening this reduces how often that heuristic fires.
+    no_speech_threshold=0.3,
+    # word_timestamps costs extra alignment passes and the pipeline
+    # doesn't use word-level timing downstream — keep it off for speed.
+    word_timestamps=False,
+)
+
+def _run_whisper(model, audio, vad_filter: bool, vad_parameters: dict | None = None):
+    kwargs = dict(_DECODE_KWARGS)
+    if vad_filter:
+        kwargs["vad_filter"] = True
+        kwargs["vad_parameters"] = vad_parameters
+    else:
+        kwargs["vad_filter"] = False
+    return model.transcribe(audio, **kwargs)
+
+def _covered_seconds(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Merge a list of (start,end) into a sorted, non-overlapping union."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [list(ordered[0])]
+    for s, e in ordered[1:]:
+        if s <= merged[-1][1] + 0.05:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [(s, e) for s, e in merged]
+
+def _find_uncovered_active_spans(audio_path: str, covered: list[tuple[float, float]],
+                                 min_gap_s: float = 1.0) -> list[tuple[float, float]]:
+    """
+    Energy-based safety net: independently of whisper's own segmentation,
+    scan the audio for stretches that are clearly NOT silence (well above
+    the file's noise floor) and check whether whisper's output actually
+    covers them. This catches whisper's internal "classify a whole ~30s
+    decode window as no-speech and skip it" failure mode, which was
+    observed to drop entire dialogue lines (10-30s at a time) even though
+    the audio in that window was at normal speech loudness — not silence,
+    so a plain silencedetect/VAD pass alone would not have flagged it as
+    suspicious the way "loud but untranscribed" does.
+    """
+    import soundfile as sf
+    import numpy as np
+
+    wav, sr = sf.read(audio_path)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    wav = wav.astype("float32")
+
+    frame = max(1, int(sr * 0.05))  # 50ms frames
+    n_frames = len(wav) // frame
+    if n_frames == 0:
+        return []
+    rms = np.sqrt(np.mean(
+        wav[:n_frames * frame].reshape(n_frames, frame) ** 2, axis=1
+    ) + 1e-12)
+    db = 20 * np.log10(rms + 1e-9)
+
+    # Noise floor from the quietest 20% of frames, with a sane absolute cap —
+    # active threshold sits comfortably above the floor so background hiss
+    # doesn't get flagged, but real speech (measured earlier at roughly
+    # -15..-19 dBFS mean in this pipeline) clears it easily.
+    floor = float(np.percentile(db, 20))
+    active_thresh = max(floor + 12.0, -45.0)
+    is_active = db > active_thresh
+
+    # Merge active frames into spans, bridging short dips (breaths, plosives).
+    spans = []
+    bridge_frames = int(0.6 / 0.05)  # bridge gaps up to 600ms
+    start = None
+    gap = 0
+    for i, a in enumerate(is_active):
+        if a:
+            if start is None:
+                start = i
+            gap = 0
+        else:
+            if start is not None:
+                gap += 1
+                if gap > bridge_frames:
+                    spans.append((start * 0.05, (i - gap) * 0.05))
+                    start = None
+                    gap = 0
+    if start is not None:
+        spans.append((start * 0.05, len(is_active) * 0.05))
+
+    # Compare each active span against whisper's covered union; report the
+    # portion of any active span not covered, if that portion is long
+    # enough to plausibly be a dropped line rather than jitter.
+    uncovered = []
+    for s, e in spans:
+        if e - s < min_gap_s:
+            continue
+        remaining = [(s, e)]
+        for cs, ce in covered:
+            next_remaining = []
+            for rs, re in remaining:
+                if ce <= rs or cs >= re:
+                    next_remaining.append((rs, re))
+                    continue
+                if cs > rs:
+                    next_remaining.append((rs, cs))
+                if ce < re:
+                    next_remaining.append((ce, re))
+            remaining = next_remaining
+        for rs, re in remaining:
+            if re - rs >= min_gap_s:
+                uncovered.append((rs, re))
+    return uncovered
+
 def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
     from faster_whisper import WhisperModel
+    import soundfile as sf
+
     log(f"Loading faster-whisper '{model_name}' (first run downloads model)…")
     # int8 quantization keeps large-v3 accuracy while cutting memory/CPU time
     # vs float32/float16 on CPU-only inference.
     model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=_CPU_CAP, num_workers=1)
-    segs, info = model.transcribe(
-        audio_path, language="hi",
-        # VAD filtering was confirmed to silently drop entire real dialogue
-        # lines (min_silence_duration_ms=300/threshold=0.5 misclassified
-        # ~27s of clearly audible speech as non-speech in one test clip) —
-        # that showed up as missing words/sentences in the dubbed output.
-        # Correctness matters more than the VAD speedup here.
-        # NOTE: transcribing the file in fixed-size chunks (to bound a
-        # separate long-segment skip-ahead issue) was tried and made things
-        # worse — chopping mid-sentence via ffmpeg -ss/-to gave whisper a
-        # cold/misaligned start on each chunk and it produced near-empty
-        # output for entire chunks. Single-pass + a lower no_speech
-        # threshold is the fix that actually reduced dropped dialogue.
-        vad_filter=False,
-        # Lower than the 0.6 default: with vad_filter off, whisper's own
-        # no-speech heuristic was the next thing causing it to give up on
-        # stretches of real (sometimes overlapping/noisy) speech and jump
-        # its timestamp ahead, silently skipping several seconds of
-        # dialogue. Loosening this reduced — though did not fully
-        # eliminate — that skip-ahead behavior in testing.
-        no_speech_threshold=0.3,
-        # Greedy decoding (beam_size=1) is several times faster than the
-        # default beam_size=5 with only a small accuracy trade-off — worth it
-        # for "max speed" on a large model. condition_on_previous_text=True
-        # was tried to improve continuity but caused repeated multi-minute
-        # decoder stalls right after a long/ambiguous segment — keep it False.
-        beam_size=1,
-        best_of=1,
-        condition_on_previous_text=False,
-        # word_timestamps costs extra alignment passes and the pipeline
-        # doesn't use word-level timing downstream — keep it off for speed.
-        word_timestamps=False,
+
+    # Primary pass: silero VAD (built into faster-whisper) with lenient,
+    # speech-preserving parameters. An earlier attempt used aggressive
+    # defaults (threshold=0.5, min_silence_duration_ms=300) which
+    # misclassified ~27s of clearly audible speech as non-speech — that
+    # was reverted in favor of a raw single-pass decode. But a raw
+    # single pass has its own failure mode: whisper decodes internally in
+    # ~30s windows, and was observed to occasionally mark an entire window
+    # as "no speech" and skip it outright, dropping whole dialogue lines
+    # (confirmed via direct testing: 14s and 30s stretches of normal-volume,
+    # coherent Hindi dialogue produced zero transcribed segments in a
+    # single continuous pass, but transcribed correctly once isolated).
+    # A tuned VAD pass bounds each continuous decode span so a single bad
+    # window can't silently swallow that much real dialogue, while the
+    # lenient threshold/long min-silence/generous padding avoid the
+    # over-aggressive cuts that caused the earlier regression.
+    vad_params = dict(
+        threshold=0.2,
+        min_silence_duration_ms=700,
+        speech_pad_ms=400,
+        max_speech_duration_s=20,
     )
+    segs, info = _run_whisper(model, audio_path, vad_filter=True, vad_parameters=vad_params)
+
     results = []
     for s in segs:
         text = s.text.strip()
@@ -215,7 +347,63 @@ def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
             "text":  text,
             "words": [],
         })
-    log(f"Transcription: {len(results)} segments, detected language confidence {info.language_probability:.2%}")
+    log(f"Transcription pass 1 (VAD-bounded): {len(results)} segments, "
+        f"detected language confidence {info.language_probability:.2%}")
+
+    # Safety net: independently scan for loud-but-untranscribed stretches
+    # (whisper's failure mode is silent — it doesn't error, it just emits
+    # nothing for that window) and re-decode just those spans in isolation,
+    # where they reliably transcribe correctly (confirmed by testing).
+    covered = _covered_seconds([(r["start"], r["end"]) for r in results])
+    gaps = _find_uncovered_active_spans(audio_path, covered, min_gap_s=1.0)
+
+    if gaps:
+        log(f"Found {len(gaps)} untranscribed but audibly active span(s) — "
+            f"re-decoding each in isolation to recover dropped dialogue")
+        wav, sr = sf.read(audio_path)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        wav = wav.astype("float32")
+        total_len_s = len(wav) / sr
+
+        recovered_total = 0
+        for gs, ge in gaps:
+            pad = 0.3
+            seg_s = max(0.0, gs - pad)
+            seg_e = min(total_len_s, ge + pad)
+            si, ei = int(seg_s * sr), int(seg_e * sr)
+            clip = wav[si:ei]
+            if len(clip) < sr * 0.3:
+                continue
+            try:
+                sub_segs, _ = _run_whisper(model, clip, vad_filter=False)
+                recovered = []
+                for s in sub_segs:
+                    text = s.text.strip()
+                    if not text:
+                        continue
+                    recovered.append({
+                        "start": round(seg_s + s.start, 3),
+                        "end":   round(seg_s + s.end, 3),
+                        "text":  text,
+                        "words": [],
+                    })
+                if recovered:
+                    log(f"  recovered {len(recovered)} segment(s) in "
+                        f"[{gs:.1f}-{ge:.1f}]s: "
+                        + " / ".join(r["text"][:40] for r in recovered))
+                    results.extend(recovered)
+                    recovered_total += len(recovered)
+                else:
+                    log(f"  re-decode of [{gs:.1f}-{ge:.1f}]s produced no "
+                        f"text (likely non-speech audio, e.g. music/noise)")
+            except Exception as e:
+                log(f"  gap re-decode of [{gs:.1f}-{ge:.1f}]s failed: {e}")
+
+        if recovered_total:
+            results.sort(key=lambda r: r["start"])
+            log(f"Transcription after gap recovery: {len(results)} segments "
+                f"total ({recovered_total} recovered)")
 
     # Free the whisper model before later stages (speaker ID, cloning) load
     # their own models, so peak memory doesn't stack across stages.
