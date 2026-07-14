@@ -80,10 +80,14 @@ def extract_audio(video: str, out16k: str):
     ffrun("-i", video, "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out16k)
 
 # ── Stage 2: vocal separation (demucs) ──────────────────────────────────────
-def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str | None]:
+def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str | None, bool]:
     """
     Run demucs (same quality as pyvideotrans UVR --is_separate).
-    Returns (vocals_path, background_path) or (None, None) on failure.
+    Returns (vocals_path, background_path, used_true_separation). The third
+    value is False whenever the fallback path (FFmpeg phase-cancel, or raw
+    extraction) was used instead — in that case the "vocals" track still
+    has background music mixed into it, which downstream stages (ASR) need
+    to know so they can call in the Groq AI fallback for accuracy.
     """
     try:
         import torch, torchaudio
@@ -152,13 +156,13 @@ def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str |
         del model, sources, wav_tensor, vocal_wav, bg_wav
         gc.collect()
 
-        return vocals_16k, bg_path
+        return vocals_16k, bg_path, True
 
     except Exception as e:
         log(f"demucs failed ({e}), falling back to FFmpeg phase-cancel")
         return _fallback_separate(video, work_dir)
 
-def _fallback_separate(video: str, work_dir: str) -> tuple[str | None, str | None]:
+def _fallback_separate(video: str, work_dir: str) -> tuple[str | None, str | None, bool]:
     try:
         ch = channels(video)
         if ch >= 2:
@@ -169,14 +173,18 @@ def _fallback_separate(video: str, work_dir: str) -> tuple[str | None, str | Non
         ffrun("-i", video, "-filter_complex", filt_bg, "-map", "[bg]",
               "-ar", "44100", "-ac", "2", bg_path)
 
+        # Phase-cancel gives a usable background track for mixing, but the
+        # "vocals" track below is still the raw full mix — music is NOT
+        # actually removed from it. Callers must treat this as
+        # mixed_background=True for ASR purposes.
         vocals_16k = os.path.join(work_dir, "vocals_16k.wav")
         ffrun("-i", video, "-vn", "-ar", "16000", "-ac", "1", vocals_16k)
-        return vocals_16k, bg_path
+        return vocals_16k, bg_path, False
     except Exception as e:
         log(f"Fallback separation also failed: {e}")
         vocals_16k = os.path.join(work_dir, "audio_16k.wav")
         ffrun("-i", video, "-vn", "-ar", "16000", "-ac", "1", vocals_16k)
-        return vocals_16k, None
+        return vocals_16k, None, False
 
 # ── Stage 3: ASR (faster-whisper) ───────────────────────────────────────────
 _DECODE_KWARGS = dict(
@@ -208,6 +216,108 @@ def _run_whisper(model, audio, vad_filter: bool, vad_parameters: dict | None = N
     else:
         kwargs["vad_filter"] = False
     return model.transcribe(audio, **kwargs)
+
+# ── Groq AI fallback (used when vocals/background separation still leaves
+# music mixed into the track Whisper has to transcribe) ────────────────────
+_GROQ_WARNED = False
+
+def _groq_available() -> bool:
+    global _GROQ_WARNED
+    if os.environ.get("GROQ_API_KEY"):
+        return True
+    if not _GROQ_WARNED:
+        log("GROQ_API_KEY not set — skipping Groq AI fallback for "
+            "music-mixed audio (local whisper-only results will be used)")
+        _GROQ_WARNED = True
+    return False
+
+def _groq_transcribe_clip(wav: "object", sr: int, language: str = "hi") -> str | None:
+    """
+    Send an isolated audio clip to Groq's hosted whisper-large-v3. Used as a
+    second opinion when local faster-whisper produces nothing for a clip
+    that is audibly active — Groq's hosted model runs a different
+    implementation/infra than our local int8 CPU model and was confirmed in
+    testing to transcribe some music-mixed clips local whisper missed.
+    """
+    if not _groq_available():
+        return None
+    try:
+        import requests, io, soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, wav, sr, format="WAV")
+        buf.seek(0)
+        r = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"},
+            files={"file": ("clip.wav", buf, "audio/wav")},
+            data={"model": "whisper-large-v3", "language": language, "response_format": "json"},
+            timeout=60,
+        )
+        if r.status_code != 200:
+            log(f"  Groq transcription request failed: {r.status_code} {r.text[:200]}")
+            return None
+        text = (r.json().get("text") or "").strip()
+        return text or None
+    except Exception as e:
+        log(f"  Groq transcription request errored: {e}")
+        return None
+
+def _groq_flag_garbled_segments(segments: list[dict]) -> list[int]:
+    """
+    LLM-based review pass (Groq llama-3.3-70b-versatile): the energy-based
+    gap safety net only catches dialogue whisper dropped *entirely* (silent
+    gaps in the output). When background music bleeds into the vocals
+    track, whisper can also produce a segment that IS present but whose
+    text is garbled/hallucinated/wrong-language — an energy scan can't see
+    that because audio coverage looks fine. An LLM reading the transcript
+    in context can spot text that doesn't fit (code-switched gibberish,
+    nonsense syllables, repeated filler) so those specific segments can be
+    re-decoded via Groq Whisper too.
+    """
+    if not _groq_available() or not segments:
+        return []
+    try:
+        import requests, json as _json
+        listing = "\n".join(
+            f"{i}: [{s['start']:.1f}-{s['end']:.1f}] {s['text']}"
+            for i, s in enumerate(segments)
+        )
+        prompt = (
+            "This is an automatic speech-to-text transcript of Hindi dialogue. "
+            "Background music bleeding into the audio sometimes causes a line to "
+            "come out garbled: nonsense syllables, random mixed-language gibberish, "
+            "or text that clearly doesn't form a coherent sentence in context. "
+            "Read the numbered lines below and return ONLY a JSON array of the "
+            "integer indices of lines that look garbled/hallucinated this way. "
+            "If none look garbled, return []. Do not flag lines just for being "
+            "short, informal, or containing English loanwords — only flag actual "
+            "gibberish.\n\n" + listing
+        )
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"},
+            json={
+                "model": "llama-3.3-70b-versatile",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+            },
+            timeout=45,
+        )
+        if r.status_code != 200:
+            log(f"  Groq transcript review request failed: {r.status_code} {r.text[:200]}")
+            return []
+        content = r.json()["choices"][0]["message"]["content"]
+        # Model may wrap the array in prose/code fences despite instructions —
+        # extract the first [...] block rather than assuming a clean response.
+        start = content.find("[")
+        end = content.rfind("]")
+        if start == -1 or end == -1:
+            return []
+        indices = _json.loads(content[start:end + 1])
+        return [i for i in indices if isinstance(i, int) and 0 <= i < len(segments)]
+    except Exception as e:
+        log(f"  Groq transcript review errored: {e}")
+        return []
 
 def _covered_seconds(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
     """Merge a list of (start,end) into a sorted, non-overlapping union."""
@@ -304,14 +414,87 @@ def _find_uncovered_active_spans(audio_path: str, covered: list[tuple[float, flo
                 uncovered.append((rs, re))
     return uncovered
 
-def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
+def _find_chunk_boundaries(wav, sr: int, target_s: float = 70.0, min_s: float = 30.0) -> list[float]:
+    """
+    Pick split points near every `target_s` seconds, snapped to the nearest
+    natural pause (a stretch of low energy) so a chunk boundary doesn't fall
+    mid-word. Returns a sorted list of cut points in seconds (excluding 0
+    and the file end).
+    """
+    import numpy as np
+    total_s = len(wav) / sr
+    if total_s <= target_s * 1.5:
+        return []  # short enough to process as a single chunk
+
+    frame = max(1, int(sr * 0.05))
+    n_frames = len(wav) // frame
+    rms = np.sqrt(np.mean(
+        wav[:n_frames * frame].reshape(n_frames, frame) ** 2, axis=1
+    ) + 1e-12)
+    db = 20 * np.log10(rms + 1e-9)
+    floor = float(np.percentile(db, 20))
+    quiet_thresh = max(floor + 6.0, -50.0)
+
+    cuts = []
+    n_chunks = max(1, round(total_s / target_s))
+    search_radius_s = min(target_s * 0.4, 15.0)
+    for k in range(1, n_chunks):
+        target = k * total_s / n_chunks
+        lo = max(0.0, target - search_radius_s)
+        hi = min(total_s, target + search_radius_s)
+        lo_f, hi_f = int(lo / 0.05), min(n_frames, int(hi / 0.05))
+        if hi_f <= lo_f:
+            cuts.append(target)
+            continue
+        window = db[lo_f:hi_f]
+        quiet_idxs = np.where(window <= quiet_thresh)[0]
+        if len(quiet_idxs) > 0:
+            # pick the quiet frame closest to the target point
+            target_f = int(target / 0.05) - lo_f
+            best = quiet_idxs[np.argmin(np.abs(quiet_idxs - target_f))]
+            cuts.append((lo_f + best) * 0.05)
+        else:
+            cuts.append(target)  # no quiet spot found nearby — hard cut
+
+    # drop cuts too close together/to the edges (degenerate tiny chunks)
+    cuts = sorted(set(round(c, 2) for c in cuts))
+    filtered = []
+    prev = 0.0
+    for c in cuts:
+        if c - prev >= min_s and total_s - c >= min_s:
+            filtered.append(c)
+            prev = c
+    return filtered
+
+def transcribe(audio_path: str, model_name: str = "large-v3",
+              mixed_background: bool = False) -> list[dict]:
     from faster_whisper import WhisperModel
     import soundfile as sf
+    import numpy as np
 
     log(f"Loading faster-whisper '{model_name}' (first run downloads model)…")
     # int8 quantization keeps large-v3 accuracy while cutting memory/CPU time
     # vs float32/float16 on CPU-only inference.
     model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=_CPU_CAP, num_workers=1)
+
+    wav, sr = sf.read(audio_path)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    wav = wav.astype("float32")
+    total_len_s = len(wav) / sr
+
+    # Cut the file into ~70s pieces at natural pauses before transcribing.
+    # Processing the whole file in one continuous decode is what let a
+    # single bad ~30s window silently swallow 14-30s of real dialogue (see
+    # gap-recovery note below) — bounding each independent decode to a
+    # shorter, silence-snapped chunk shrinks the blast radius of that
+    # failure mode and keeps memory/latency predictable on long videos.
+    cut_points = _find_chunk_boundaries(wav, sr)
+    bounds = [0.0] + cut_points + [total_len_s]
+    chunks = list(zip(bounds[:-1], bounds[1:]))
+    if len(chunks) > 1:
+        log(f"Split into {len(chunks)} chunk(s) for transcription: "
+            + ", ".join(f"[{a:.0f}-{b:.0f}]s" for a, b in chunks))
 
     # Primary pass: silero VAD (built into faster-whisper) with lenient,
     # speech-preserving parameters. An earlier attempt used aggressive
@@ -334,21 +517,24 @@ def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
         speech_pad_ms=400,
         max_speech_duration_s=20,
     )
-    segs, info = _run_whisper(model, audio_path, vad_filter=True, vad_parameters=vad_params)
 
     results = []
-    for s in segs:
-        text = s.text.strip()
-        if not text:
-            continue
-        results.append({
-            "start": round(s.start, 3),
-            "end":   round(s.end,   3),
-            "text":  text,
-            "words": [],
-        })
-    log(f"Transcription pass 1 (VAD-bounded): {len(results)} segments, "
-        f"detected language confidence {info.language_probability:.2%}")
+    for c_start, c_end in chunks:
+        si, ei = int(c_start * sr), int(c_end * sr)
+        clip = wav[si:ei] if len(chunks) > 1 else audio_path
+        segs, info = _run_whisper(model, clip, vad_filter=True, vad_parameters=vad_params)
+        for s in segs:
+            text = s.text.strip()
+            if not text:
+                continue
+            results.append({
+                "start": round(c_start + s.start, 3),
+                "end":   round(c_start + s.end, 3),
+                "text":  text,
+                "words": [],
+            })
+    results.sort(key=lambda r: r["start"])
+    log(f"Transcription pass 1 (VAD-bounded, chunked): {len(results)} segments")
 
     # Safety net: independently scan for loud-but-untranscribed stretches
     # (whisper's failure mode is silent — it doesn't error, it just emits
@@ -360,11 +546,6 @@ def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
     if gaps:
         log(f"Found {len(gaps)} untranscribed but audibly active span(s) — "
             f"re-decoding each in isolation to recover dropped dialogue")
-        wav, sr = sf.read(audio_path)
-        if wav.ndim > 1:
-            wav = wav.mean(axis=1)
-        wav = wav.astype("float32")
-        total_len_s = len(wav) / sr
 
         recovered_total = 0
         for gs, ge in gaps:
@@ -375,9 +556,9 @@ def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
             clip = wav[si:ei]
             if len(clip) < sr * 0.3:
                 continue
+            recovered = []
             try:
                 sub_segs, _ = _run_whisper(model, clip, vad_filter=False)
-                recovered = []
                 for s in sub_segs:
                     text = s.text.strip()
                     if not text:
@@ -388,22 +569,63 @@ def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
                         "text":  text,
                         "words": [],
                     })
-                if recovered:
-                    log(f"  recovered {len(recovered)} segment(s) in "
-                        f"[{gs:.1f}-{ge:.1f}]s: "
-                        + " / ".join(r["text"][:40] for r in recovered))
-                    results.extend(recovered)
-                    recovered_total += len(recovered)
-                else:
-                    log(f"  re-decode of [{gs:.1f}-{ge:.1f}]s produced no "
-                        f"text (likely non-speech audio, e.g. music/noise)")
             except Exception as e:
-                log(f"  gap re-decode of [{gs:.1f}-{ge:.1f}]s failed: {e}")
+                log(f"  local gap re-decode of [{gs:.1f}-{ge:.1f}]s failed: {e}")
+
+            # If local whisper still found nothing and the vocals track has
+            # background music mixed in (separation fell back to phase-
+            # cancel rather than true demucs isolation), the music itself
+            # may be confusing the local model's no-speech heuristic. Groq's
+            # hosted whisper-large-v3 runs different infra/decoding and was
+            # confirmed in testing to pick up dialogue local whisper missed
+            # in exactly this scenario — try it before giving up on the gap.
+            if not recovered and mixed_background:
+                ai_text = _groq_transcribe_clip(clip, sr)
+                if ai_text:
+                    recovered.append({
+                        "start": round(seg_s, 3),
+                        "end":   round(seg_e, 3),
+                        "text":  ai_text,
+                        "words": [],
+                    })
+                    log(f"  Groq AI fallback recovered text for [{gs:.1f}-{ge:.1f}]s")
+
+            if recovered:
+                log(f"  recovered {len(recovered)} segment(s) in "
+                    f"[{gs:.1f}-{ge:.1f}]s: "
+                    + " / ".join(r["text"][:40] for r in recovered))
+                results.extend(recovered)
+                recovered_total += len(recovered)
+            else:
+                log(f"  re-decode of [{gs:.1f}-{ge:.1f}]s produced no "
+                    f"text (likely non-speech audio, e.g. music/noise)")
 
         if recovered_total:
             results.sort(key=lambda r: r["start"])
             log(f"Transcription after gap recovery: {len(results)} segments "
                 f"total ({recovered_total} recovered)")
+
+    # Second failure mode when music is mixed in: a segment IS present but
+    # its text is garbled because the music bled into the decode — energy
+    # coverage looks fine so the safety net above can't see it. Have an LLM
+    # read the transcript in context to flag lines that look like
+    # gibberish/hallucination, then re-decode just those via Groq Whisper.
+    if mixed_background and results:
+        flagged = _groq_flag_garbled_segments(results)
+        if flagged:
+            log(f"AI transcript review flagged {len(flagged)} possibly "
+                f"garbled segment(s) — re-decoding via Groq")
+            for i in flagged:
+                seg = results[i]
+                si, ei = int(seg["start"] * sr), int(seg["end"] * sr)
+                clip = wav[max(0, si):min(len(wav), ei)]
+                if len(clip) < sr * 0.3:
+                    continue
+                ai_text = _groq_transcribe_clip(clip, sr)
+                if ai_text and ai_text != seg["text"]:
+                    log(f"  segment [{seg['start']:.1f}-{seg['end']:.1f}]s: "
+                        f"'{seg['text'][:40]}' -> '{ai_text[:40]}'")
+                    seg["text"] = ai_text
 
     # Free the whisper model before later stages (speaker ID, cloning) load
     # their own models, so peak memory doesn't stack across stages.
@@ -885,20 +1107,31 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         update_progress("separating", 8,
                         "Separating vocals from background music (demucs)…")
         if separate_background:
-            vocals_16k, bg_path = separate_vocals_demucs(input_path, output_dir)
+            vocals_16k, bg_path, used_demucs = separate_vocals_demucs(input_path, output_dir)
         else:
             vocals_16k = os.path.join(output_dir, "audio_16k.wav")
             extract_audio(input_path, vocals_16k)
             bg_path = None
+            used_demucs = False
 
         if not vocals_16k or not os.path.exists(vocals_16k):
             vocals_16k = os.path.join(output_dir, "audio_16k.wav")
             extract_audio(input_path, vocals_16k)
+            used_demucs = False
+
+        # True vocal isolation didn't happen, so whatever ASR transcribes on
+        # still has background music mixed in — flag this so the ASR stage
+        # brings in the Groq AI fallback for the spots that trips up.
+        mixed_background = not used_demucs
+        if mixed_background:
+            log("Vocals/background were NOT cleanly separated — the "
+                "transcription stage will use Groq AI as a secondary "
+                "opinion on any dialogue local whisper struggles with")
 
         # ── 3. Transcribe ───────────────────────────────────────────────────
         update_progress("transcribing", 18,
                         f"Transcribing Hindi speech — faster-whisper {whisper_model}…")
-        segments = transcribe(vocals_16k, whisper_model)
+        segments = transcribe(vocals_16k, whisper_model, mixed_background=mixed_background)
         if not segments:
             raise RuntimeError("No speech detected in video. Check that the video has a Hindi audio track.")
 

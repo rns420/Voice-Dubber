@@ -1,3 +1,4 @@
 - [Voice cloning pipeline](voice-cloning-pipeline.md) — uses Coqui XTTS v2 + resemblyzer in .venv; NixOS blocks system pip so uv venv is required
 - [htdemucs segment crash](demucs-htdemucs-segment-crash.md) — apply_model(segment=N) with N != model's native 7.8s crashes every run, silently forcing the low-quality fallback
 - [Whisper skips real dialogue windows](whisper-window-skip-dialogue-drop.md) — single-pass transcribe can drop whole ~14-30s loud/real-speech windows as "no speech"; needs bounded VAD + energy-based gap recovery
+- [Chunked transcription + Groq AI hybrid fallback](dubbing-chunking-groq-hybrid.md) — audio is chunked before ASR; Groq whisper+LLM used as second opinion when vocal/bg separation leaves music mixed in
