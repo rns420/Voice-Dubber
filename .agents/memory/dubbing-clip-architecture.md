@@ -1,39 +1,42 @@
 ---
-name: Dubbing clip-based parallel architecture
-description: The dubbing pipeline splits the video into short clips early and processes them in parallel — replaces the old 60s sequential "parts" approach.
+name: Dubbing pipeline architecture
+description: The dubbing pipeline processes the full video in one pass — no clip splitting. Clips were removed July 2026 due to seam artifacts and the clip fallback silently playing original Hindi audio.
 ---
 
-## Architecture (as of July 2026)
+## Architecture (current — no clips)
 
-**Global sequential phase** (needs full audio for consistency):
+**Sequential global phases:**
 1. Demucs vocal separation on full video → vocals_16k.wav + bg.wav
 2. faster-whisper ASR on full vocals → transcript
 3. resemblyzer + K-Means speaker detection → per-segment labels + reference clips
 4. Google Translate → English segments
 
-**Parallel clip phase** (`ThreadPoolExecutor`, `MAX_WORKERS = cpu_count//2`, capped at 4):
-- Segments grouped into ~9s clips by `_group_into_clips(translated, CLIP_S=9.0)`
-- Each clip runs `_process_clip()`: TTS → FFmpeg rubberband stretch → `assemble_audio_clip_based` mix
-- TTS calls serialized via `_tts_lock` (ChatterBox not thread-safe)
-- FFmpeg subprocesses (stretch, mix) run fully in parallel across workers
-- Clip fallback: failed clip → original Hindi audio slice; rest of video unaffected
+**TTS + stretch phase (sequential TTS, parallel FFmpeg):**
+- One shared ChatterBox/XTTS model loaded once in main thread before the loop
+- Segments processed one-by-one (TTS serialised via `_tts_inference_lock` inside `tts_clone_segment`)
+- Each `time_stretch` (FFmpeg rubberband) submitted to a `ThreadPoolExecutor` immediately after TTS → runs while next TTS call executes
+- All dubbed segments collected in timeline order after `_stretch_pool.shutdown(wait=True)`
 
-**Concat phase**: `ffmpeg -f concat` in timestamp order → final_audio.wav → mux with video
+**Single assembly pass:**
+- `assemble_audio_clip_based(dubbed_segs, vid_dur, bg_path, 0.0, final_audio, output_dir)`
+- Covers entire video timeline as ONE part — no clip boundaries, no seam artifacts
+- Segments have absolute timeline positions; `part_abs_start=0.0`
+- Gap windows filled with background music slice; dialogue windows use sidechain ducking
 
 ## Key decisions
 
-**Why threads not processes:**
-- ChatterBox loaded once in main thread, shared (no N×4GB RAM)
-- GIL released during torch inference and FFmpeg subprocess calls
-- No IPC overhead
+**Why clips were removed:**
+- Clips required a per-clip fallback that used original Hindi audio on any clip failure
+- Old `_tts_lock` was never defined → NameError → every clip failed → whole video played Hindi
+- Clip seams created audible artifacts in the assembled audio
+- No real parallelism benefit: TTS was serialized anyway; only FFmpeg was parallel (preserved via stretch pool)
 
-**Why `_tts_lock` not a Semaphore(N):**
-- ChatterBox is not thread-safe (shared PyTorch buffers)
-- Only FFmpeg work benefits from parallelism — that happens outside the lock
+**Why one shared TTS model (not per-thread):**
+- ChatterBox ≈ 2-4 GB; loading N copies for N workers stacks RAM and creates 20+ min load hang
+- `_model_load_lock` prevents concurrent downloads; `_tts_inference_lock` serialises inference
+- Real parallelism: FFmpeg stretch/mix via `_stretch_pool` overlaps with TTS on the next segment
 
-**Why ~9s clips:**
-- Matches typical spoken sentence length
-- TTS fills the slot naturally (stretch ratio near 1×)
-- rubberband handles residual ±30% cleanly
-
-**Why:** Old 60s "parts" created segments where the Hindi speaker took 30s for one utterance → English TTS only 14s → 2× stretch → bad quality even with rubberband. Short clips eliminate this structurally.
+**Timeout guards:**
+- Whisper: `_run_whisper_safe()` runs generator in thread, timeout = max(300s, 6× chunk duration)
+- TTS inference: `_TTS_INFERENCE_TIMEOUT = 180s` per segment via ThreadPoolExecutor future
+- edge-tts: `asyncio.wait_for(..., timeout=45)`

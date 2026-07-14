@@ -1,0 +1,6 @@
+file '/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/clip0005_final.wav_clips/w0000.wav'
+file '/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/clip0005_final.wav_clips/w0001.wav'
+file '/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/clip0005_final.wav_clips/w0002.wav'
+file '/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/clip0005_final.wav_clips/w0003.wav'
+file '/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/clip0005_final.wav_clips/w0004.wav'
+file '/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/clip0005_final.wav_clips/w0005.wav'

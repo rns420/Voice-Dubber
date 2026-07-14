@@ -1,0 +1,22 @@
+[
+  {
+    "id": "speaker_1",
+    "label": "Speaker 1",
+    "speakerIndex": 0,
+    "voiceId": "en-US-GuyNeural",
+    "voiceName": "en-US-GuyNeural",
+    "refWav": "/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/ref_speaker_1.wav",
+    "refWavRel": "ref_speaker_1.wav",
+    "sampleUrl": "/api/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/speakers/speaker_1/sample"
+  },
+  {
+    "id": "speaker_2",
+    "label": "Speaker 2",
+    "speakerIndex": 1,
+    "voiceId": "en-US-AriaNeural",
+    "voiceName": "en-US-AriaNeural",
+    "refWav": "/home/runner/workspace/artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/ref_speaker_2.wav",
+    "refWavRel": "ref_speaker_2.wav",
+    "sampleUrl": "/api/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/speakers/speaker_2/sample"
+  }
+]

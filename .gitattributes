@@ -8,3 +8,5 @@ artifacts/api-server/uploads/45d0664c-1745-44ca-89df-5d52c3c96adf.mp4 filter=lfs
 artifacts/api-server/uploads/6dc0de7d-04fc-4623-8ee0-f29c5eb043e5.mp4 filter=lfs diff=lfs merge=lfs -text
 artifacts/api-server/uploads/8da9d0c2-31e2-42da-a772-4bae2cbbcec3.mp4 filter=lfs diff=lfs merge=lfs -text
 artifacts/api-server/uploads/8427a75e-5692-473a-8097-02e92b77d1a8.mp4 filter=lfs diff=lfs merge=lfs -text
+artifacts/api-server/jobs/e09a95c7-aa5f-4bdc-984d-962f5d9a7ad4/dubbed_e3bcf61b-36c0-451b-8d55-5cf35dcf4812.mp4 filter=lfs diff=lfs merge=lfs -text
+artifacts/api-server/uploads/e3bcf61b-36c0-451b-8d55-5cf35dcf4812.mp4 filter=lfs diff=lfs merge=lfs -text

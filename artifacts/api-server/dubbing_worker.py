@@ -1278,12 +1278,12 @@ def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
         shutil.copy(in_wav, out_wav)
         return False
 
-# ── Stage 9: clip-based audio assembly ───────────────────────────────────────
+# ── Stage 9: full-video audio assembly ───────────────────────────────────────
 def assemble_audio_clip_based(
-    dubbed_segs: list,        # [{"start": rel_s, "end": rel_s, "wav": path}]
-    part_dur: float,          # duration of this video part in seconds
+    dubbed_segs: list,        # [{"start": abs_s, "end": abs_s, "wav": path}]
+    part_dur: float,          # total duration to cover (== vid_dur for whole video)
     bg_path: str | None,      # cleaned background.wav (full video length)
-    part_abs_start: float,    # this part's start position in the full video
+    part_abs_start: float,    # offset into the bg track (0.0 when covering full video)
     out_wav: str,             # destination path for the assembled WAV
     work_dir: str,
 ) -> None:
@@ -1588,186 +1588,104 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         with open(os.path.join(output_dir, "translation.json"), "w", encoding="utf-8") as f:
             json.dump(translated, f, ensure_ascii=False, indent=2)
 
-        # ── 7+8+9. Clip-based parallel dubbing ───────────────────────────────
+        # ── 7+8+9. Dub every segment then assemble the full video audio ─────────
         #
-        # Architecture
-        # ────────────
-        # STEP A  Group all translated segments into short clips of ~CLIP_S
-        #         seconds each.  Cuts snap to segment boundaries so no clip
-        #         starts or ends mid-utterance.  Short clips mean each
-        #         segment occupies most of its clip → TTS fills the slot
-        #         naturally and stretch ratios stay near 1×.
-        #
-        # STEP B  Process every clip in parallel with a ThreadPoolExecutor.
-        #         • ONE shared TTS model loaded in the main thread.
-        #           _tts_inference_lock inside tts_clone_segment serialises
-        #           inference (memory constraint); a per-segment timeout
-        #           (180s) prevents a stuck inference freezing the job.
-        #         • FFmpeg time-stretch and mix subprocesses are independent
-        #           OS processes — they run fully in parallel across workers,
-        #           overlapping with TTS for other clips.
-        #         • If a clip fails entirely, only that clip falls back to
-        #           the original Hindi audio; the rest of the video is fine.
-        #
-        # STEP C  Concatenate clip WAVs in timestamp order → final audio.
+        # Architecture (no clips)
+        # ────────────────────────
+        # • TTS runs sequentially — _tts_inference_lock inside tts_clone_segment
+        #   prevents two threads calling the shared model simultaneously.
+        # • FFmpeg rubberband time-stretch is submitted to a thread pool right
+        #   after each TTS call so stretch jobs overlap with subsequent TTS calls.
+        # • Once all segments are dubbed and stretched, a single assembly pass
+        #   covers the entire video timeline — no clip boundaries, no seam
+        #   artifacts, no silent gaps where clips used to be stitched together.
 
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        CLIP_S      = 9.0                                    # target clip length (seconds)
-        MAX_WORKERS = min(4, max(2, (os.cpu_count() or 4) // 2))
+        from concurrent.futures import ThreadPoolExecutor
 
         update_progress("cloning_voices", 50,
                         "Loading voice cloning model (ChatterBox / XTTS-v2)…")
-        _load_chatterbox() or _load_xtts()
+        _get_chatterbox() or _get_xtts()
 
-        # ── STEP A: group segments into short clips ───────────────────────────
-        def _group_into_clips(segs: list, target_s: float) -> list[list[dict]]:
-            """
-            Partition segments into groups whose total duration is ≥ target_s
-            (or whatever remains at the end).  Boundaries fall between segments
-            so clips never split an utterance in the middle.
-            """
-            groups: list[list[dict]] = []
-            cur: list[dict] = []
-            cur_start: float | None = None
-            for seg in segs:
-                if cur_start is None:
-                    cur_start = seg["start"]
-                cur.append(seg)
-                if seg["end"] - cur_start >= target_s:
-                    groups.append(cur)
-                    cur, cur_start = [], None
-            if cur:
-                groups.append(cur)
-            return groups
-
-        # Stamp every segment with a stable global index before fanning out
-        for _si, _seg in enumerate(translated):
-            _seg["_idx"] = _si
-
-        clips   = _group_into_clips(translated, CLIP_S)
-        n_clips = len(clips)
-        n_total = len(translated)
-        log(f"Video split into {n_clips} clips (~{CLIP_S:.0f}s each), "
-            f"{n_total} segments, {MAX_WORKERS} parallel workers")
-
-        # ── Thread-safe shared state ──────────────────────────────────────────
-        _stats_lock    = _threading_module.Lock()
+        n_total        = len(translated)
         clone_count    = 0
         fallback_count = 0
 
-        # ── STEP B: per-clip worker ───────────────────────────────────────────
-        def _process_clip(clip_idx: int, clip_segs: list) -> str:
-            """
-            TTS → time-stretch → mix for every segment in this clip.
-            Returns the path to the assembled clip WAV.
+        # Stretch pool — FFmpeg subprocess per segment, fully parallel
+        _stretch_pool = ThreadPoolExecutor(
+            max_workers=min(4, max(1, os.cpu_count() or 2))
+        )
+        # si → (stretch_future_or_None, final_wav_path, abs_start, abs_end)
+        _stretch_map: dict[int, tuple] = {}
 
-            TTS inference is serialised via _tts_inference_lock (inside
-            tts_clone_segment) so the shared model is never called from two
-            threads simultaneously — memory constraint.  FFmpeg rubberband-
-            stretch and clip-mix subprocesses are independent OS processes
-            and run fully in parallel across all worker threads.
-            """
-            nonlocal clone_count, fallback_count
+        for si, seg in enumerate(translated):
+            text    = seg.get("en", "").strip()
+            if not text:
+                continue
+            sp      = seg["speaker"]
+            ref     = ref_clips.get(sp)
+            seg_dur = seg["end"] - seg["start"]
 
-            clip_start = clip_segs[0]["start"]
-            clip_end   = clip_segs[-1]["end"]
-            clip_dur   = clip_end - clip_start
+            raw_wav   = os.path.join(segs_dir, f"raw_{si:04d}.wav")
+            final_wav = os.path.join(segs_dir, f"tts_{si:04d}.wav")
 
-            dubbed_segs: list[dict] = []
-
-            for seg in clip_segs:
-                text    = seg.get("en", "").strip()
-                if not text:
-                    continue
-                sp      = seg["speaker"]
-                ref     = ref_clips.get(sp)
-                seg_dur = seg["end"] - seg["start"]
-                si      = seg["_idx"]
-
-                raw_wav   = os.path.join(segs_dir, f"raw_{si:04d}.wav")
-                final_wav = os.path.join(segs_dir, f"tts_{si:04d}.wav")
-
-                # No global TTS lock — each thread uses its own model instance.
-                # _stats_lock guards only the shared counters below.
-                update_progress(
-                    "cloning_voices",
-                    50 + int(40 * (clip_idx / max(n_clips, 1))),
-                    f"Clip {clip_idx+1}/{n_clips} · Speaker {sp+1} dubbing…"
-                )
-                cloned = tts_clone_segment(
-                    text, ref, raw_wav,
-                    fallback_voices.get(sp, voice_role)
-                )
-
-                with _stats_lock:
-                    if cloned:
-                        clone_count += 1
-                    else:
-                        fallback_count += 1
-
-                if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
-                    log(f"Clip {clip_idx} seg {si}: empty TTS — skipping")
-                    continue
-
-                # FFmpeg rubberband stretch — subprocess, parallelises freely
-                if seg_dur > 0.3:
-                    time_stretch(raw_wav, final_wav, seg_dur)
-                else:
-                    shutil.copy(raw_wav, final_wav)
-
-                dubbed_segs.append({
-                    "start": seg["start"] - clip_start,   # relative to clip
-                    "end":   seg["end"]   - clip_start,
-                    "wav":   final_wav,
-                })
-
-            # FFmpeg mix for this clip — also runs in parallel
-            clip_final = os.path.join(output_dir, f"clip{clip_idx:04d}_final.wav")
-            assemble_audio_clip_based(
-                dubbed_segs, clip_dur, bg_path, clip_start, clip_final, output_dir
+            update_progress(
+                "cloning_voices",
+                50 + int(40 * si / max(n_total, 1)),
+                f"Dubbing segment {si+1}/{n_total} · Speaker {sp+1}…",
             )
-            return clip_final
+            cloned = tts_clone_segment(
+                text, ref, raw_wav,
+                fallback_voices.get(sp, voice_role),
+            )
+            if cloned:
+                clone_count += 1
+            else:
+                fallback_count += 1
 
-        # ── Launch parallel workers ───────────────────────────────────────────
-        clip_wavs: list[str | None] = [None] * n_clips
+            if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
+                log(f"Seg {si}: TTS produced no audio — skipping")
+                continue
 
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            future_map = {
-                pool.submit(_process_clip, ci, clip_segs): ci
-                for ci, clip_segs in enumerate(clips)
-            }
-            for fut in as_completed(future_map):
-                ci = future_map[fut]
+            # Fire-and-forget time-stretch; runs while the next TTS call executes
+            if seg_dur > 0.3:
+                fut = _stretch_pool.submit(time_stretch, raw_wav, final_wav, seg_dur)
+            else:
+                shutil.copy(raw_wav, final_wav)
+                fut = None
+            _stretch_map[si] = (fut, final_wav, seg["start"], seg["end"])
+
+        _stretch_pool.shutdown(wait=True)   # wait for all pending stretches
+
+        # Collect finished segments in timeline order
+        dubbed_segs: list[dict] = []
+        for si in sorted(_stretch_map):
+            fut, final_wav, start, end = _stretch_map[si]
+            if fut is not None:
                 try:
-                    clip_wavs[ci] = fut.result()
-                    log(f"✓ Clip {ci+1}/{n_clips} complete")
-                except Exception as exc:
-                    log(f"✗ Clip {ci+1}/{n_clips} failed ({exc}) — "
-                        f"falling back to original audio\n{traceback.format_exc()}")
-                    c_start = clips[ci][0]["start"]
-                    c_dur   = clips[ci][-1]["end"] - c_start
-                    fb_wav  = os.path.join(output_dir, f"clip{ci:04d}_orig.wav")
-                    ffrun("-i", input_path, "-vn",
-                          "-ss", str(c_start), "-t", str(c_dur),
-                          "-ar", "44100", "-ac", "2", fb_wav)
-                    clip_wavs[ci] = fb_wav
-
-        # ── STEP C: concatenate clips into the full audio track ───────────────
-        update_progress("assembling", 88, f"Combining {n_clips} clips…")
-        final_audio = os.path.join(output_dir, "final_audio.wav")
-        if len(clip_wavs) == 1:
-            shutil.copy(clip_wavs[0], final_audio)
-        else:
-            concat_list = os.path.join(output_dir, "concat_list.txt")
-            with open(concat_list, "w") as f:
-                for cw in clip_wavs:
-                    f.write(f"file '{os.path.abspath(cw)}'\n")
-            ffrun("-f", "concat", "-safe", "0", "-i", concat_list,
-                  "-ar", "44100", "-ac", "2", final_audio)
+                    fut.result()
+                except Exception as e:
+                    log(f"Seg {si}: time-stretch failed ({e}) — using raw TTS")
+                    raw_wav = os.path.join(segs_dir, f"raw_{si:04d}.wav")
+                    if os.path.exists(raw_wav):
+                        shutil.copy(raw_wav, final_wav)
+            if os.path.exists(final_wav) and os.path.getsize(final_wav) > 0:
+                dubbed_segs.append({"start": start, "end": end, "wav": final_wav})
 
         log(f"TTS done: {clone_count} cloned, {fallback_count} edge-tts fallback, "
-            f"{n_clips} clip(s) processed")
+            f"{n_total} segment(s)")
+
+        # ── Assemble full audio track (whole video = one pass, no clip seams) ──
+        update_progress("assembling", 90,
+                        f"Assembling {len(dubbed_segs)} segments into final audio…")
+        final_audio = os.path.join(output_dir, "final_audio.wav")
+        assemble_audio_clip_based(
+            dubbed_segs,   # absolute timeline positions (part_abs_start = 0)
+            vid_dur,       # full video duration
+            bg_path,       # separated background track (or None)
+            0.0,           # this "part" starts at t=0 — it IS the whole video
+            final_audio,
+            output_dir,
+        )
 
         # ── 10. Build final video ────────────────────────────────────────────
         update_progress("assembling", 97, "Encoding final dubbed video…")
