@@ -17,7 +17,7 @@ Pipeline:
   9. Final video mux
 """
 
-import sys, os, json, shutil, time, subprocess, threading, math, traceback, gc
+import sys, os, json, shutil, time, subprocess, threading, math, traceback, gc, tempfile
 from pathlib import Path
 
 # Cap BLAS/torch thread fan-out — each thread allocates its own scratch
@@ -173,16 +173,30 @@ def transcribe(audio_path: str, model_name: str = "large-v3") -> list[dict]:
     model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=_CPU_CAP, num_workers=1)
     segs, info = model.transcribe(
         audio_path, language="hi",
-        vad_filter=True,
-        # Longer min-silence + higher threshold trims more non-speech before
-        # it ever reaches the decoder — the single biggest speed lever for
-        # real-world clips with pauses/background noise.
-        vad_parameters={"min_silence_duration_ms": 300, "threshold": 0.5},
+        # VAD filtering was confirmed to silently drop entire real dialogue
+        # lines (min_silence_duration_ms=300/threshold=0.5 misclassified
+        # ~27s of clearly audible speech as non-speech in one test clip) —
+        # that showed up as missing words/sentences in the dubbed output.
+        # Correctness matters more than the VAD speedup here.
+        # NOTE: transcribing the file in fixed-size chunks (to bound a
+        # separate long-segment skip-ahead issue) was tried and made things
+        # worse — chopping mid-sentence via ffmpeg -ss/-to gave whisper a
+        # cold/misaligned start on each chunk and it produced near-empty
+        # output for entire chunks. Single-pass + a lower no_speech
+        # threshold is the fix that actually reduced dropped dialogue.
+        vad_filter=False,
+        # Lower than the 0.6 default: with vad_filter off, whisper's own
+        # no-speech heuristic was the next thing causing it to give up on
+        # stretches of real (sometimes overlapping/noisy) speech and jump
+        # its timestamp ahead, silently skipping several seconds of
+        # dialogue. Loosening this reduced — though did not fully
+        # eliminate — that skip-ahead behavior in testing.
+        no_speech_threshold=0.3,
         # Greedy decoding (beam_size=1) is several times faster than the
         # default beam_size=5 with only a small accuracy trade-off — worth it
-        # for "max speed" on a large model. condition_on_previous_text=False
-        # avoids the decoder re-attending to prior context every segment
-        # (extra compute) and prevents rare repetition-loop stalls.
+        # for "max speed" on a large model. condition_on_previous_text=True
+        # was tried to improve continuity but caused repeated multi-minute
+        # decoder stalls right after a long/ambiguous segment — keep it False.
         beam_size=1,
         best_of=1,
         condition_on_previous_text=False,
@@ -286,33 +300,46 @@ def extract_references(audio_16k: str, segments: list, labels: list,
     refs = {}
     for sp, clips in by_speaker.items():
         clips.sort()
-        # Merge nearby clips
+        # Merge nearby clips (still in chronological order)
         merged = [list(clips[0])]
         for s, e in clips[1:]:
             if s - merged[-1][1] < 1.5:
                 merged[-1][1] = e
             else:
                 merged.append([s, e])
-        merged.sort(key=lambda x: x[1] - x[0], reverse=True)
 
-        # Find best 15–30 s block
-        best_s, best_e = merged[0]
-        dur = best_e - best_s
-        if dur < 5.0:
-            # stitch
-            total = 0.0
-            stitched = []
-            for s, e in merged:
-                stitched.append((s, e))
+        # Pick clips by duration (longest first) but NEVER derive the
+        # reference window from min(selected start)..max(selected end) —
+        # for a speaker with short, scattered lines the longest clip can
+        # occur *after* the shortest one in time, which previously produced
+        # a negative/zero-length window (best_e < best_s) and silently wrote
+        # an empty reference wav, making every later cloning attempt for
+        # that speaker fail identically and fall back to a generic voice.
+        by_duration = sorted(merged, key=lambda x: x[1] - x[0], reverse=True)
+        if by_duration[0][1] - by_duration[0][0] >= 5.0:
+            selected = [by_duration[0]]
+        else:
+            selected, total = [], 0.0
+            for s, e in by_duration:
+                selected.append((s, e))
                 total += e - s
                 if total >= 12.0:
                     break
-            best_s = stitched[0][0]
-            best_e = stitched[-1][1]
 
-        best_e = min(best_e, best_s + 30.0)
-        si, ei = int(best_s * sr), min(int(best_e * sr), len(wav))
-        clip = wav[si:ei]
+        # Concatenate the actual selected audio (in time order, capped to
+        # 30s each) rather than slicing one wide time window — this also
+        # avoids pulling in other speakers'/silence audio between clips.
+        selected.sort(key=lambda x: x[0])
+        pieces = []
+        for s, e in selected:
+            e = min(e, s + 30.0)
+            si, ei = int(s * sr), min(int(e * sr), len(wav))
+            if ei > si:
+                pieces.append(wav[si:ei])
+        clip = np.concatenate(pieces) if pieces else np.zeros(int(sr * 0.5), dtype="float32")
+        if len(clip) < sr * 0.5:
+            log(f"Speaker {sp+1}: reference audio too short ({len(clip)/sr:.2f}s) — "
+                f"cloning for this speaker will likely fail and fall back")
 
         if HAS_NR:
             try:
@@ -331,7 +358,8 @@ def extract_references(audio_16k: str, segments: list, labels: list,
             pass
 
         refs[sp] = ref_22k
-        log(f"Speaker {sp+1}: reference clip {best_e-best_s:.1f}s → {ref_22k}")
+        log(f"Speaker {sp+1}: reference clip {len(clip)/sr:.1f}s (from {len(selected)} "
+            f"line(s)) → {ref_22k}")
 
     return refs
 
