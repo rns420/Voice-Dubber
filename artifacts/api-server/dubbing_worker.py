@@ -12,7 +12,7 @@ Pipeline:
   4. noisereduce → best reference clip per speaker
   5. deep-translator Google (translation)    ← pyvideotrans translate_type=0
   6. ChatterBox TTS (voice cloning)          ← pyvideotrans tts_type=7  (XTTS-v2 fallback, edge-tts last resort)
-  7. pyrubberband time-stretch               ← pyvideotrans _rate.py SpeedRate logic
+  7. FFmpeg rubberband filter time-stretch    ← pitch-preserving, no external binary
   8. FFmpeg adelay assembly + audio mix
   9. Final video mux
 """
@@ -20,19 +20,16 @@ Pipeline:
 import sys, os, json, shutil, time, subprocess, threading, math, traceback, gc, tempfile
 from pathlib import Path
 
-# ── rubberband PATH fix ───────────────────────────────────────────────────────
-# pyrubberband calls 'rubberband' via subprocess.  On NixOS the binary lands in
-# ~/.nix-profile/bin which isn't automatically on the worker's PATH.  Add it now
-# so the pitch-preserving time-stretch is available instead of atempo fallback.
-for _rb_dir in (
-    os.path.expanduser("~/.nix-profile/bin"),
-    "/nix/var/nix/profiles/default/bin",
-    "/run/current-system/sw/bin",
-):
-    if os.path.isfile(os.path.join(_rb_dir, "rubberband")):
-        if _rb_dir not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = _rb_dir + ":" + os.environ.get("PATH", "")
-        break
+# ── GPU auto-detection ────────────────────────────────────────────────────────
+# Prefer CUDA when a GPU is present; fall back to CPU silently.
+# _DEVICE is used by demucs, faster-whisper, and ChatterBox — one place to
+# flip for the whole pipeline when a GPU becomes available.
+try:
+    import torch as _torch_probe
+    _DEVICE = "cuda" if _torch_probe.cuda.is_available() else "cpu"
+    del _torch_probe
+except Exception:
+    _DEVICE = "cpu"
 
 # Cap BLAS/torch thread fan-out — each thread allocates its own scratch
 # buffers, so on constrained memory (this container has ~8GB total, shared
@@ -218,7 +215,7 @@ def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str |
             wav_tensor = wav_tensor.repeat(2, 1)
         wav_tensor = wav_tensor.unsqueeze(0)  # (1, 2, T)
 
-        log("Running demucs separation (CPU — may take a few minutes)…")
+        log(f"Running demucs separation ({_DEVICE.upper()} — may take a few minutes)…")
         with torch.no_grad():
             # segment=None: let each demucs model use its own native chunk size.
             # For htdemucs/htdemucs_ft the native value is 7.8s (343980 samples at
@@ -233,7 +230,7 @@ def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str |
             # of slightly more compute (worth it for quality).
             sources = apply_model(
                 model, wav_tensor,
-                device="cpu", progress=False,
+                device=_DEVICE, progress=False,
                 segment=None, overlap=0.5,
             )[0]
 
@@ -586,7 +583,8 @@ def transcribe(audio_path: str, model_name: str = "large-v3",
     log(f"Loading faster-whisper '{model_name}' (first run downloads model)…")
     # int8 quantization keeps large-v3 accuracy while cutting memory/CPU time
     # vs float32/float16 on CPU-only inference.
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=_CPU_CAP, num_workers=1)
+    compute = "float16" if _DEVICE == "cuda" else "int8"
+    model = WhisperModel(model_name, device=_DEVICE, compute_type=compute, cpu_threads=_CPU_CAP, num_workers=1)
 
     wav, sr = sf.read(audio_path)
     if wav.ndim > 1:
@@ -973,7 +971,7 @@ def _load_chatterbox():
     try:
         from chatterbox.tts import ChatterboxTTS
         log("Loading ChatterBox TTS (downloads ~1.2 GB on first run)…")
-        _chatterbox_model = ChatterboxTTS.from_pretrained(device="cpu")
+        _chatterbox_model = ChatterboxTTS.from_pretrained(device=_DEVICE)
         log("ChatterBox ready")
         return _chatterbox_model
     except Exception as e:
@@ -1098,16 +1096,16 @@ def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
 def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
     """
     Pitch-preserving speed adjustment to match original video slot duration.
-    Priority: pyrubberband (pitch-preserving) → atempo (acceptable for mild
-    ratios only) → no-op (copy as-is for extreme ratios where atempo would
-    destroy voice quality more than a timing mismatch would).
 
-    Key insight: atempo does NOT preserve pitch. At 2× speed the speaker sounds
-    like a chipmunk; at 0.5× they sound like a demon. A natural-sounding voice
-    that finishes slightly early or late is far less jarring than a pitch-shifted
-    robotic one. So when rubberband is unavailable we clamp more aggressively:
-    ratios beyond 1.4× / below 0.75× simply copy the file unchanged and let
-    the clip-based assembly fill any remaining gap with background music.
+    Strategy (in priority order):
+    1. FFmpeg rubberband filter — pitch-preserving, built into this FFmpeg build
+       (--enable-librubberband), handles ratios from ~0.25× to ~4× cleanly.
+       No external binary needed; the filter is invoked via -af rubberband=tempo=X.
+    2. atempo fallback — only for mild ratios (0.75–1.4×) where pitch drift is
+       barely audible.  atempo does NOT preserve pitch — at 2× the voice sounds
+       like a chipmunk.
+    3. Copy as-is — for extreme ratios where even atempo would be jarring.  The
+       clip-based assembler pads the remaining slot with background music.
     """
     try:
         actual = duration(in_wav)
@@ -1115,32 +1113,31 @@ def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
             shutil.copy(in_wav, out_wav)
             return True
 
-        ratio = actual / target_sec   # >1 = TTS is too slow → must speed up
+        ratio = actual / target_sec   # >1 = TTS too slow → speed up; <1 = TTS too fast → slow down
 
-        if abs(ratio - 1.0) < 0.05:  # within 5% → no adjustment needed
+        if abs(ratio - 1.0) < 0.03:  # within 3% → no adjustment needed
             shutil.copy(in_wav, out_wav)
             return True
 
-        ratio = max(0.4, min(2.5, ratio))
+        # Clamp to a sensible range (rubberband starts to artifact beyond ~3×)
+        ratio = max(0.33, min(3.0, ratio))
 
-        # ── Try pyrubberband first (pitch-preserving, any ratio) ────────────
+        # ── 1. FFmpeg rubberband filter (pitch-preserving, preferred) ────────
+        # This FFmpeg build was compiled with --enable-librubberband so the
+        # `rubberband` filter is available without any external binary.
+        # tempo=X means play at X× speed (>1 = faster, <1 = slower).
         try:
-            import pyrubberband as pyrb
-            import soundfile as sf
-            y, sr = sf.read(in_wav)
-            y_stretched = pyrb.time_stretch(y, sr, ratio)
-            sf.write(out_wav, y_stretched, sr)
+            tmp = out_wav + ".rb_tmp.wav"
+            ffrun("-i", in_wav, "-af", f"rubberband=tempo={ratio:.6f}", "-ar", "22050", tmp)
+            os.replace(tmp, out_wav)
             log(f"  rubberband stretch {ratio:.2f}× ({actual:.2f}s → {target_sec:.2f}s)")
             return True
         except Exception as e:
-            log(f"pyrubberband failed ({e}), trying atempo")
+            log(f"  FFmpeg rubberband failed ({e}), trying atempo")
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
-        # ── atempo fallback — only for mild ratios ──────────────────────────
-        # atempo is a tempo filter without pitch compensation.  It sounds
-        # acceptable up to about ±40% (0.75–1.4×) but becomes obviously
-        # robotic beyond that.  For extreme cases, don't stretch at all —
-        # the clip-based assembler will pad the remaining slot with background
-        # music, which is far less disruptive than a pitch-shifted voice.
+        # ── 2. atempo fallback — mild ratios only ────────────────────────────
         ATEMPO_MAX = 1.4
         ATEMPO_MIN = 0.75
         if ratio > ATEMPO_MAX or ratio < ATEMPO_MIN:
@@ -1149,7 +1146,6 @@ def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
             shutil.copy(in_wav, out_wav)
             return True
 
-        # Chain multiple atempo filters to stay within each filter's 0.5–2.0× limit
         filters = []
         r = ratio
         while r > 2.0:
@@ -1476,165 +1472,180 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         with open(os.path.join(output_dir, "translation.json"), "w", encoding="utf-8") as f:
             json.dump(translated, f, ensure_ascii=False, indent=2)
 
-        # ── 6b. Split long segments at sentence boundaries ──────────────────
-        # A 30s source segment forces TTS to generate ~15s of speech that then
-        # needs a 2× time-stretch.  With atempo (no pitch correction) this
-        # produces a robotic, unusable voice.  Even with rubberband, 2× is near
-        # the quality limit.  Instead: split long English translations at
-        # sentence/clause boundaries and allocate time proportionally — each
-        # sub-segment stays short enough (<8s) that TTS runs well and the
-        # stretch ratio stays under ≈1.5× where both rubberband and atempo
-        # are transparent.
-        def _split_long_segments(segs: list, max_slot_s: float = 8.0) -> list:
-            import re
-            out = []
-            for seg in segs:
-                slot = seg["end"] - seg["start"]
-                text = seg.get("en", "").strip()
-                if slot <= max_slot_s or not text:
-                    out.append(seg)
-                    continue
-                # Split at sentence-ending punctuation followed by a space
-                parts = re.split(r'(?<=[.!?,;—])\s+', text)
-                parts = [p.strip() for p in parts if p.strip()]
-                if len(parts) <= 1:
-                    out.append(seg)
-                    continue
-                # Allocate time proportionally to char count
-                lens = [len(p) for p in parts]
-                total = sum(lens) or 1
-                cursor = seg["start"]
-                for k, (part, ln) in enumerate(zip(parts, lens)):
-                    frac = ln / total
-                    sub_end = seg["end"] if k == len(parts) - 1 else cursor + slot * frac
-                    out.append({**seg, "en": part, "start": cursor, "end": sub_end})
-                    log(f"  Split long segment [{seg['start']:.1f}-{seg['end']:.1f}]s "
-                        f"→ sub {k+1}/{len(parts)}: [{cursor:.1f}-{sub_end:.1f}]s")
-                    cursor = sub_end
-            return out
+        # ── 7+8+9. Clip-based parallel dubbing ───────────────────────────────
+        #
+        # Architecture
+        # ────────────
+        # STEP A  Group all translated segments into short clips of ~CLIP_S
+        #         seconds each.  Cuts snap to segment boundaries so no clip
+        #         starts or ends mid-utterance.  Short clips mean each
+        #         segment occupies most of its clip → TTS fills the slot
+        #         naturally and stretch ratios stay near 1×.
+        #
+        # STEP B  Process every clip in parallel with a ThreadPoolExecutor.
+        #         • TTS calls (ChatterBox/XTTS-v2) are serialized via a Lock
+        #           because the model is shared and not thread-safe.
+        #         • FFmpeg time-stretch and mix subprocesses are independent
+        #           OS processes — they run fully in parallel across workers.
+        #         • If a clip fails entirely, only that clip falls back to
+        #           the original Hindi audio; the rest of the video is fine.
+        #
+        # STEP C  Concatenate clip WAVs in timestamp order → final audio.
 
-        pre_split = len(translated)
-        translated = _split_long_segments(translated)
-        if len(translated) != pre_split:
-            log(f"Long-segment split: {pre_split} → {len(translated)} segments")
-            with open(os.path.join(output_dir, "translation.json"), "w", encoding="utf-8") as f:
-                json.dump(translated, f, ensure_ascii=False, indent=2)
+        import threading
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        # ── 7+8+9. Per-part TTS + time-stretch + assembly ────────────────────
-        # The video is split into independent "parts" (silence-snapped, ~60s
-        # each) and each part's TTS/stretch/assembly runs in its own
-        # try/except. If a part's processing throws (a bad TTS call, a
-        # stretch failure, anything), only that part falls back to its
-        # original Hindi audio — the rest of the video still gets dubbed
-        # normally, instead of one bad segment failing the whole job.
+        CLIP_S      = 9.0                                    # target clip length (seconds)
+        MAX_WORKERS = min(4, max(2, (os.cpu_count() or 4) // 2))
+
         update_progress("cloning_voices", 50,
                         "Loading voice cloning model (ChatterBox / XTTS-v2)…")
-
-        # Pre-warm the best available TTS model
         _load_chatterbox() or _load_xtts()
 
-        import soundfile as sf
-        vwav, vsr = sf.read(vocals_16k)
-        if vwav.ndim > 1:
-            vwav = vwav.mean(axis=1)
-        cut_points = _find_chunk_boundaries(vwav.astype("float32"), vsr, target_s=60.0, min_s=25.0)
-        part_bounds = [0.0] + cut_points + [vid_dur]
-        parts = list(zip(part_bounds[:-1], part_bounds[1:]))
-        log(f"Processing dubbing in {len(parts)} independent part(s): "
-            + ", ".join(f"[{a:.0f}-{b:.0f}]s" for a, b in parts))
+        # ── STEP A: group segments into short clips ───────────────────────────
+        def _group_into_clips(segs: list, target_s: float) -> list[list[dict]]:
+            """
+            Partition segments into groups whose total duration is ≥ target_s
+            (or whatever remains at the end).  Boundaries fall between segments
+            so clips never split an utterance in the middle.
+            """
+            groups: list[list[dict]] = []
+            cur: list[dict] = []
+            cur_start: float | None = None
+            for seg in segs:
+                if cur_start is None:
+                    cur_start = seg["start"]
+                cur.append(seg)
+                if seg["end"] - cur_start >= target_s:
+                    groups.append(cur)
+                    cur, cur_start = [], None
+            if cur:
+                groups.append(cur)
+            return groups
 
+        # Stamp every segment with a stable global index before fanning out
+        for _si, _seg in enumerate(translated):
+            _seg["_idx"] = _si
+
+        clips   = _group_into_clips(translated, CLIP_S)
+        n_clips = len(clips)
         n_total = len(translated)
-        clone_count = 0
+        log(f"Video split into {n_clips} clips (~{CLIP_S:.0f}s each), "
+            f"{n_total} segments, {MAX_WORKERS} parallel workers")
+
+        # ── Thread-safe shared state ──────────────────────────────────────────
+        _tts_lock    = threading.Lock()   # one TTS call at a time
+        _stats_lock  = threading.Lock()
+        clone_count    = 0
         fallback_count = 0
-        part_wavs = []  # in order, one wav per part covering exactly [a,b)
 
-        for p_idx, (p_start, p_end) in enumerate(parts):
-            p_dur = p_end - p_start
-            part_segs = [(i, seg) for i, seg in enumerate(translated)
-                        if p_start <= seg["start"] < p_end]
-            try:
-                # ── TTS + time-stretch per segment ───────────────────────────
-                # dubbed_segs collects {start, end, wav} with timestamps
-                # relative to this part's own start (so window 0 = part begin).
-                dubbed_segs = []
-                for i, seg in part_segs:
-                    text = seg["en"].strip()
-                    if not text:
-                        continue
+        # ── STEP B: per-clip worker ───────────────────────────────────────────
+        def _process_clip(clip_idx: int, clip_segs: list) -> str:
+            """
+            TTS → time-stretch → mix for every segment in this clip.
+            Returns the path to the assembled clip WAV.
+            FFmpeg subprocesses inside here run in parallel across threads.
+            """
+            nonlocal clone_count, fallback_count
 
-                    sp = seg["speaker"]
-                    ref = ref_clips.get(sp)
-                    orig_dur = seg["end"] - seg["start"]
+            clip_start = clip_segs[0]["start"]
+            clip_end   = clip_segs[-1]["end"]
+            clip_dur   = clip_end - clip_start
 
-                    pct = 50 + int(35 * (i / max(n_total, 1)))
+            dubbed_segs: list[dict] = []
+
+            for seg in clip_segs:
+                text    = seg.get("en", "").strip()
+                if not text:
+                    continue
+                sp      = seg["speaker"]
+                ref     = ref_clips.get(sp)
+                seg_dur = seg["end"] - seg["start"]
+                si      = seg["_idx"]
+
+                raw_wav   = os.path.join(segs_dir, f"raw_{si:04d}.wav")
+                final_wav = os.path.join(segs_dir, f"tts_{si:04d}.wav")
+
+                # TTS must be serialized — model is shared, not thread-safe
+                with _tts_lock:
                     update_progress(
-                        "cloning_voices", pct,
-                        f"Part {p_idx+1}/{len(parts)} · segment {i+1}/{n_total} — "
-                        f"Speaker {sp+1} ({'cloning' if ref else 'edge-tts'})…"
+                        "cloning_voices",
+                        50 + int(40 * (clip_idx / max(n_clips, 1))),
+                        f"Clip {clip_idx+1}/{n_clips} · Speaker {sp+1} dubbing…"
+                    )
+                    cloned = tts_clone_segment(
+                        text, ref, raw_wav,
+                        fallback_voices.get(sp, voice_role)
                     )
 
-                    raw_wav   = os.path.join(segs_dir, f"raw_{i:04d}.wav")
-                    final_wav = os.path.join(segs_dir, f"tts_{i:04d}.wav")
-
-                    cloned = tts_clone_segment(text, ref, raw_wav, fallback_voices.get(sp, voice_role))
+                with _stats_lock:
                     if cloned:
                         clone_count += 1
                     else:
                         fallback_count += 1
 
-                    if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
-                        log(f"Skipping empty segment {i}")
-                        continue
+                if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
+                    log(f"Clip {clip_idx} seg {si}: empty TTS — skipping")
+                    continue
 
-                    # Time-stretch to fit the original slot duration exactly,
-                    # so the per-segment window in assemble_audio_clip_based
-                    # is always filled without silence or cut-off speech.
-                    if orig_dur > 0.3:
-                        time_stretch(raw_wav, final_wav, orig_dur)
-                    else:
-                        shutil.copy(raw_wav, final_wav)
+                # FFmpeg rubberband stretch — subprocess, parallelises freely
+                if seg_dur > 0.3:
+                    time_stretch(raw_wav, final_wav, seg_dur)
+                else:
+                    shutil.copy(raw_wav, final_wav)
 
-                    dubbed_segs.append({
-                        "start": seg["start"] - p_start,   # relative to part
-                        "end":   seg["end"]   - p_start,
-                        "wav":   final_wav,
-                    })
+                dubbed_segs.append({
+                    "start": seg["start"] - clip_start,   # relative to clip
+                    "end":   seg["end"]   - clip_start,
+                    "wav":   final_wav,
+                })
 
-                # ── Clip-based audio assembly ────────────────────────────────
-                # Each time window (gap or dialogue) becomes its own WAV clip,
-                # then all clips are concatenated — no adelay+amix cascade.
-                # Gaps get background music (not silence); dialogue windows get
-                # TTS + sidechain-ducked background, independently mastered.
-                part_final = os.path.join(output_dir, f"part{p_idx}_final.wav")
-                assemble_audio_clip_based(
-                    dubbed_segs, p_dur, bg_path, p_start, part_final, output_dir
-                )
-                part_wavs.append(part_final)
+            # FFmpeg mix for this clip — also runs in parallel
+            clip_final = os.path.join(output_dir, f"clip{clip_idx:04d}_final.wav")
+            assemble_audio_clip_based(
+                dubbed_segs, clip_dur, bg_path, clip_start, clip_final, output_dir
+            )
+            return clip_final
 
-            except Exception as e:
-                log(f"Part {p_idx+1} [{p_start:.0f}-{p_end:.0f}]s dubbing failed "
-                    f"({e}) — falling back to original audio for just this part\n"
-                    f"{traceback.format_exc()}")
-                fallback_wav = os.path.join(output_dir, f"part{p_idx}_orig.wav")
-                ffrun("-i", input_path, "-vn", "-ss", str(p_start), "-t", str(p_dur),
-                     "-ar", "44100", "-ac", "2", fallback_wav)
-                part_wavs.append(fallback_wav)
+        # ── Launch parallel workers ───────────────────────────────────────────
+        clip_wavs: list[str | None] = [None] * n_clips
 
-        # ── 9b. Concatenate parts into the full-length audio track ──────────
-        update_progress("assembling", 88, "Combining dubbed parts…")
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            future_map = {
+                pool.submit(_process_clip, ci, clip_segs): ci
+                for ci, clip_segs in enumerate(clips)
+            }
+            for fut in as_completed(future_map):
+                ci = future_map[fut]
+                try:
+                    clip_wavs[ci] = fut.result()
+                    log(f"✓ Clip {ci+1}/{n_clips} complete")
+                except Exception as exc:
+                    log(f"✗ Clip {ci+1}/{n_clips} failed ({exc}) — "
+                        f"falling back to original audio\n{traceback.format_exc()}")
+                    c_start = clips[ci][0]["start"]
+                    c_dur   = clips[ci][-1]["end"] - c_start
+                    fb_wav  = os.path.join(output_dir, f"clip{ci:04d}_orig.wav")
+                    ffrun("-i", input_path, "-vn",
+                          "-ss", str(c_start), "-t", str(c_dur),
+                          "-ar", "44100", "-ac", "2", fb_wav)
+                    clip_wavs[ci] = fb_wav
+
+        # ── STEP C: concatenate clips into the full audio track ───────────────
+        update_progress("assembling", 88, f"Combining {n_clips} clips…")
         final_audio = os.path.join(output_dir, "final_audio.wav")
-        if len(part_wavs) == 1:
-            shutil.copy(part_wavs[0], final_audio)
+        if len(clip_wavs) == 1:
+            shutil.copy(clip_wavs[0], final_audio)
         else:
             concat_list = os.path.join(output_dir, "concat_list.txt")
             with open(concat_list, "w") as f:
-                for w in part_wavs:
-                    f.write(f"file '{os.path.abspath(w)}'\n")
+                for cw in clip_wavs:
+                    f.write(f"file '{os.path.abspath(cw)}'\n")
             ffrun("-f", "concat", "-safe", "0", "-i", concat_list,
-                 "-ar", "44100", "-ac", "2", final_audio)
+                  "-ar", "44100", "-ac", "2", final_audio)
 
         log(f"TTS done: {clone_count} cloned, {fallback_count} edge-tts fallback, "
-            f"{len(parts)} part(s) processed")
+            f"{n_clips} clip(s) processed")
 
         # ── 10. Build final video ────────────────────────────────────────────
         update_progress("assembling", 97, "Encoding final dubbed video…")
