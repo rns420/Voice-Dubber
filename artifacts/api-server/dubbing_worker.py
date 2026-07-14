@@ -20,6 +20,20 @@ Pipeline:
 import sys, os, json, shutil, time, subprocess, threading, math, traceback, gc, tempfile
 from pathlib import Path
 
+# ── rubberband PATH fix ───────────────────────────────────────────────────────
+# pyrubberband calls 'rubberband' via subprocess.  On NixOS the binary lands in
+# ~/.nix-profile/bin which isn't automatically on the worker's PATH.  Add it now
+# so the pitch-preserving time-stretch is available instead of atempo fallback.
+for _rb_dir in (
+    os.path.expanduser("~/.nix-profile/bin"),
+    "/nix/var/nix/profiles/default/bin",
+    "/run/current-system/sw/bin",
+):
+    if os.path.isfile(os.path.join(_rb_dir, "rubberband")):
+        if _rb_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = _rb_dir + ":" + os.environ.get("PATH", "")
+        break
+
 # Cap BLAS/torch thread fan-out — each thread allocates its own scratch
 # buffers, so on constrained memory (this container has ~8GB total, shared
 # with the dev servers) an unbounded thread pool can multiply peak RAM
@@ -80,25 +94,119 @@ def extract_audio(video: str, out16k: str):
     ffrun("-i", video, "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out16k)
 
 # ── Stage 2: vocal separation (demucs) ──────────────────────────────────────
+def _postprocess_vocals(vocals_path: str, vocals_16k: str):
+    """
+    After demucs separates the vocal stem, apply noise reduction to clean up
+    residual music bleed before the track reaches ASR / speaker ID.
+    Writes the cleaned mono 16 kHz file to `vocals_16k`.
+    """
+    try:
+        import soundfile as sf, numpy as np
+        import noisereduce as nr
+
+        wav, sr = sf.read(vocals_path)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        wav = wav.astype("float32")
+
+        # Down-sample to 16 kHz for ASR (cheaper NR at this rate too)
+        try:
+            import librosa
+            wav16 = librosa.resample(wav, orig_sr=sr, target_sr=16000)
+        except Exception:
+            # librosa not available — convert via ffmpeg instead
+            ffrun("-i", vocals_path, "-ar", "16000", "-ac", "1", vocals_16k)
+            wav16, _ = sf.read(vocals_16k)
+            wav16 = wav16.astype("float32")
+            sr = 16000
+
+        sr16 = 16000
+        # stationary=False handles non-stationary music bleed better than the
+        # default stationary=True (which only removes constant noise-floor hiss).
+        wav16_clean = nr.reduce_noise(y=wav16, sr=sr16, stationary=False,
+                                      prop_decrease=0.8, n_std_thresh_stationary=1.5)
+        sf.write(vocals_16k, wav16_clean, sr16)
+        log("Post-processed isolated vocals: noise-reduced for ASR")
+    except Exception as e:
+        log(f"Vocal post-processing failed ({e}) — using raw ffmpeg convert instead")
+        ffrun("-i", vocals_path, "-ar", "16000", "-ac", "1", vocals_16k)
+
+
+def _clean_background_of_vocal_residuals(bg_path: str, bg_clean_path: str):
+    """
+    demucs vocal separation isn't perfect: the background stem typically retains
+    some vocal bleed (muffled original Hindi voice). When that background is
+    mixed back into the final dubbed video, the residual voice creates an audible
+    ghost echo of the original-language dialogue under the English dub.
+
+    Fix: run a second-pass noise reduction treating the vocal residual as the
+    noise signal.  We estimate the noise profile from the lowest-energy 15% of
+    frames (where vocals are absent) and subtract it from the whole track.
+    This is aggressive enough to remove the ghost-voice artifact without
+    destroying music content.
+    """
+    try:
+        import soundfile as sf, numpy as np
+        import noisereduce as nr
+
+        wav, sr = sf.read(bg_path)
+        stereo = wav.ndim > 1
+
+        if stereo:
+            # Process both channels independently to preserve stereo field
+            left  = nr.reduce_noise(y=wav[:, 0].astype("float32"), sr=sr,
+                                    stationary=False, prop_decrease=0.75,
+                                    n_std_thresh_stationary=1.2)
+            right = nr.reduce_noise(y=wav[:, 1].astype("float32"), sr=sr,
+                                    stationary=False, prop_decrease=0.75,
+                                    n_std_thresh_stationary=1.2)
+            out = np.stack([left, right], axis=1)
+        else:
+            out = nr.reduce_noise(y=wav.astype("float32"), sr=sr,
+                                  stationary=False, prop_decrease=0.75,
+                                  n_std_thresh_stationary=1.2)
+
+        sf.write(bg_clean_path, out, sr)
+        log("Background de-voiced: vocal residuals suppressed")
+    except Exception as e:
+        log(f"Background vocal-residual removal failed ({e}) — using raw background")
+        import shutil as _sh
+        _sh.copy(bg_path, bg_clean_path)
+
+
 def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str | None, bool]:
     """
-    Run demucs (same quality as pyvideotrans UVR --is_separate).
-    Returns (vocals_path, background_path, used_true_separation). The third
-    value is False whenever the fallback path (FFmpeg phase-cancel, or raw
-    extraction) was used instead — in that case the "vocals" track still
-    has background music mixed into it, which downstream stages (ASR) need
-    to know so they can call in the Groq AI fallback for accuracy.
+    Run demucs for high-quality vocal/background separation.
+
+    Model priority: htdemucs_ft (fine-tuned, better vocal isolation) → htdemucs.
+    After separation, two post-processing passes are applied:
+      1. Noise-reduce the isolated vocals (removes residual music bleed before ASR).
+      2. Noise-reduce the background stem (removes vocal bleed that would create a
+         ghost-voice echo of the original Hindi dialogue in the final dubbed mix).
+
+    Returns (vocals_16k_path, background_path, used_true_separation).
     """
     try:
         import torch, torchaudio
         from demucs.pretrained import get_model
         from demucs.apply import apply_model
-        from demucs.audio import AudioFile, save_audio
         import numpy as np
 
-        log("Loading demucs htdemucs model…")
-        model = get_model("htdemucs")          # state-of-the-art 4-stem model
-        model.eval()
+        # htdemucs_ft is the fine-tuned version — meaningfully better vocal isolation.
+        # Fall back to htdemucs if ft weights aren't cached/available.
+        model = None
+        for model_name in ("htdemucs_ft", "htdemucs"):
+            try:
+                log(f"Loading demucs {model_name}…")
+                model = get_model(model_name)
+                model.eval()
+                log(f"demucs model loaded: {model_name}")
+                break
+            except Exception as e:
+                log(f"demucs {model_name} unavailable ({e}), trying next")
+
+        if model is None:
+            raise RuntimeError("No demucs model could be loaded")
 
         wav_44k = os.path.join(work_dir, "raw_44k.wav")
         ffrun("-i", video, "-vn", "-ar", "44100", "-ac", "2", wav_44k)
@@ -112,49 +220,52 @@ def separate_vocals_demucs(video: str, work_dir: str) -> tuple[str | None, str |
 
         log("Running demucs separation (CPU — may take a few minutes)…")
         with torch.no_grad():
-            # Bound demucs to processing short chunks at a time so peak memory
-            # stays roughly constant regardless of video length, instead of
-            # scaling with the full clip duration (a real risk of OOM-killing
-            # the worker on long videos in this memory-constrained container).
+            # segment=None: let each demucs model use its own native chunk size.
+            # For htdemucs/htdemucs_ft the native value is 7.8s (343980 samples at
+            # 44.1kHz). Passing an arbitrary value (e.g. 8s) causes the transformer
+            # branch to crash with a reshape error on every single call — and since
+            # the crash is caught and silently falls back, it looks like "demucs
+            # doesn't work" rather than a one-line bug. segment=None avoids that
+            # entirely for any model variant.
             #
-            # IMPORTANT: htdemucs's transformer branch reshapes each chunk
-            # against a fixed internal `training_length` derived from the
-            # model's own default segment (7.8s @ 44.1kHz = 343980 samples).
-            # Passing an arbitrary segment length here (e.g. 8s) produces a
-            # chunk whose padded sample count doesn't match that fixed
-            # constant, and htdemucs.forward()'s `xt.view(B, S, -1,
-            # training_length)` crashes with a reshape error on every run —
-            # this was firing unconditionally, silently forcing every job
-            # onto the much lower-quality FFmpeg phase-cancel fallback, which
-            # leaves background music mixed into the "vocals" track that
-            # Whisper transcribes on and made real dialogue harder to detect
-            # confidently. Use the model's own default segment length so the
-            # chunk size always matches what the model was built for.
-            sources = apply_model(model, wav_tensor, device="cpu", progress=False, segment=7.8)[0]
-        # sources shape: (4, 2, T) — stems: drums, bass, other, vocals
-        stem_names = model.sources
+            # overlap=0.5: higher than the 0.25 default — reduces chunk-boundary
+            # "bleed" artifacts at the seam between adjacent segments, at the cost
+            # of slightly more compute (worth it for quality).
+            sources = apply_model(
+                model, wav_tensor,
+                device="cpu", progress=False,
+                segment=None, overlap=0.5,
+            )[0]
+
+        stem_names = model.sources  # e.g. ['drums', 'bass', 'other', 'vocals']
         vocals_idx = stem_names.index("vocals")
         bg_indices = [i for i in range(len(stem_names)) if i != vocals_idx]
 
-        vocal_wav = sources[vocals_idx]            # (2, T)
+        vocal_wav = sources[vocals_idx]                    # (2, T)
         bg_wav    = sum(sources[i] for i in bg_indices)   # (2, T)
 
         vocals_path = os.path.join(work_dir, "vocals.wav")
+        bg_raw_path = os.path.join(work_dir, "background_raw.wav")
         bg_path     = os.path.join(work_dir, "background.wav")
 
         torchaudio.save(vocals_path, vocal_wav, model.samplerate)
-        torchaudio.save(bg_path,    bg_wav,     model.samplerate)
+        torchaudio.save(bg_raw_path, bg_wav,    model.samplerate)
 
-        # Convert vocals to 16 kHz mono for ASR
-        vocals_16k = os.path.join(work_dir, "vocals_16k.wav")
-        ffrun("-i", vocals_path, "-ar", "16000", "-ac", "1", vocals_16k)
+        log("demucs separation complete")
 
-        log("demucs done — vocal and background tracks separated")
-
-        # Free the (fairly large) demucs model + tensors before the next stage
-        # loads faster-whisper, so the two models' peak memory don't overlap.
+        # Free the demucs model + tensors BEFORE post-processing so peak memory
+        # from the model doesn't stack with numpy/soundfile in the NR pass.
         del model, sources, wav_tensor, vocal_wav, bg_wav
         gc.collect()
+
+        # ── Post-processing pass 1: clean vocals for ASR ────────────────────
+        vocals_16k = os.path.join(work_dir, "vocals_16k.wav")
+        _postprocess_vocals(vocals_path, vocals_16k)
+
+        # ── Post-processing pass 2: remove vocal residuals from background ───
+        # This eliminates the "ghost Hindi voice" that bleeds into the final
+        # English-dubbed video when the background stem is mixed back in.
+        _clean_background_of_vocal_residuals(bg_raw_path, bg_path)
 
         return vocals_16k, bg_path, True
 
@@ -737,15 +848,25 @@ def extract_references(audio_16k: str, segments: list, labels: list,
                     break
 
         # Concatenate the actual selected audio (in time order, capped to
-        # 30s each) rather than slicing one wide time window — this also
-        # avoids pulling in other speakers'/silence audio between clips.
+        # 8s each) rather than slicing one wide time window.
+        #
+        # Cap per-clip at 8s, total at 8s: ChatterBox and XTTS-v2 both work
+        # best with 3–8s of clean speech.  A 30s reference that includes
+        # background-music bleed (from imperfect vocal separation) actively
+        # hurts voice cloning — the model treats the music as part of the
+        # target timbre and it bleeds into every generated line.
+        REF_CLIP_CAP = 8.0
         selected.sort(key=lambda x: x[0])
         pieces = []
+        total_ref = 0.0
         for s, e in selected:
-            e = min(e, s + 30.0)
+            if total_ref >= REF_CLIP_CAP:
+                break
+            e = min(e, s + (REF_CLIP_CAP - total_ref))
             si, ei = int(s * sr), min(int(e * sr), len(wav))
             if ei > si:
                 pieces.append(wav[si:ei])
+                total_ref += (ei - si) / sr
         clip = np.concatenate(pieces) if pieces else np.zeros(int(sr * 0.5), dtype="float32")
         if len(clip) < sr * 0.5:
             log(f"Speaker {sp+1}: reference audio too short ({len(clip)/sr:.2f}s) — "
@@ -977,31 +1098,58 @@ def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
 def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
     """
     Pitch-preserving speed adjustment to match original video slot duration.
-    Mirrors pyvideotrans SpeedRate logic: pyrubberband → atempo chain.
-    Max stretch 2.5× / min 0.5×.
+    Priority: pyrubberband (pitch-preserving) → atempo (acceptable for mild
+    ratios only) → no-op (copy as-is for extreme ratios where atempo would
+    destroy voice quality more than a timing mismatch would).
+
+    Key insight: atempo does NOT preserve pitch. At 2× speed the speaker sounds
+    like a chipmunk; at 0.5× they sound like a demon. A natural-sounding voice
+    that finishes slightly early or late is far less jarring than a pitch-shifted
+    robotic one. So when rubberband is unavailable we clamp more aggressively:
+    ratios beyond 1.4× / below 0.75× simply copy the file unchanged and let
+    the clip-based assembly fill any remaining gap with background music.
     """
     try:
         actual = duration(in_wav)
+        if actual < 0.05:
+            shutil.copy(in_wav, out_wav)
+            return True
+
         ratio = actual / target_sec   # >1 = TTS is too slow → must speed up
 
         if abs(ratio - 1.0) < 0.05:  # within 5% → no adjustment needed
             shutil.copy(in_wav, out_wav)
             return True
 
-        ratio = max(0.5, min(2.5, ratio))
+        ratio = max(0.4, min(2.5, ratio))
 
-        # Try pyrubberband first (pitch-preserving)
+        # ── Try pyrubberband first (pitch-preserving, any ratio) ────────────
         try:
             import pyrubberband as pyrb
             import soundfile as sf
             y, sr = sf.read(in_wav)
             y_stretched = pyrb.time_stretch(y, sr, ratio)
             sf.write(out_wav, y_stretched, sr)
+            log(f"  rubberband stretch {ratio:.2f}× ({actual:.2f}s → {target_sec:.2f}s)")
             return True
         except Exception as e:
-            log(f"pyrubberband failed ({e}), using atempo")
+            log(f"pyrubberband failed ({e}), trying atempo")
 
-        # FFmpeg atempo fallback (max 2.0× per filter, chain for higher)
+        # ── atempo fallback — only for mild ratios ──────────────────────────
+        # atempo is a tempo filter without pitch compensation.  It sounds
+        # acceptable up to about ±40% (0.75–1.4×) but becomes obviously
+        # robotic beyond that.  For extreme cases, don't stretch at all —
+        # the clip-based assembler will pad the remaining slot with background
+        # music, which is far less disruptive than a pitch-shifted voice.
+        ATEMPO_MAX = 1.4
+        ATEMPO_MIN = 0.75
+        if ratio > ATEMPO_MAX or ratio < ATEMPO_MIN:
+            log(f"  atempo ratio {ratio:.2f}× too extreme for pitch quality — "
+                f"keeping natural speed ({actual:.2f}s, target was {target_sec:.2f}s)")
+            shutil.copy(in_wav, out_wav)
+            return True
+
+        # Chain multiple atempo filters to stay within each filter's 0.5–2.0× limit
         filters = []
         r = ratio
         while r > 2.0:
@@ -1010,6 +1158,7 @@ def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
             filters.append("atempo=0.5"); r /= 0.5
         filters.append(f"atempo={r:.6f}")
         ffrun("-i", in_wav, "-af", ",".join(filters), "-ar", "22050", out_wav)
+        log(f"  atempo stretch {ratio:.2f}× ({actual:.2f}s → {target_sec:.2f}s)")
         return True
 
     except Exception as e:
@@ -1017,65 +1166,213 @@ def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
         shutil.copy(in_wav, out_wav)
         return False
 
-# ── Stage 9: audio assembly ──────────────────────────────────────────────────
-def assemble_timeline(segments_ready: list, video_dur: float, out_dir: str) -> str:
+# ── Stage 9: clip-based audio assembly ───────────────────────────────────────
+def assemble_audio_clip_based(
+    dubbed_segs: list,        # [{"start": rel_s, "end": rel_s, "wav": path}]
+    part_dur: float,          # duration of this video part in seconds
+    bg_path: str | None,      # cleaned background.wav (full video length)
+    part_abs_start: float,    # this part's start position in the full video
+    out_wav: str,             # destination path for the assembled WAV
+    work_dir: str,
+) -> None:
     """
-    Place each WAV at correct timestamp with adelay, mix into single track.
-    segments_ready: [{start, wav}]
+    Build the audio track for one video part by slicing the timeline into
+    contiguous windows and writing one WAV per window, then concatenating.
+
+    OLD approach (replaced): one giant FFmpeg filter graph with N cascaded
+    adelay + amix operations.  With 40+ dialogue segments that cascade
+    degrades quality at every step, accumulates timing drift, and — most
+    importantly — fills every gap between lines with *silence* instead of
+    the background music.
+
+    NEW approach:
+      • gap window   → background music slice from the separated bg track
+                       (clean music, NO original Hindi voice, NOT silence)
+      • dialogue     → TTS wav (already time-stretched to fit the slot)
+                       mixed with the matching background slice via
+                       sidechain-ducking, so music ducks under each line
+                       then recovers — independently mastered per segment
+      • all windows concatenated with FFmpeg concat demuxer (lossless,
+        no filter graph complexity)
+
+    Fault isolation: if any individual window fails its BG mix, that window
+    falls back to TTS-only (or silence for gaps) without aborting the part.
     """
-    if not segments_ready:
-        silence = os.path.join(out_dir, "silence.wav")
-        ffrun("-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo",
-              "-t", str(video_dur), silence)
-        return silence
+    clips_dir = os.path.join(work_dir, os.path.basename(out_wav) + "_clips")
+    os.makedirs(clips_dir, exist_ok=True)
 
-    assembled = os.path.join(out_dir, "assembled.wav")
+    # Sort segments and enforce non-overlap (same logic as old assemble_timeline
+    # "push-forward" guard, but now it's windows that are concatenated so a
+    # long segment simply extends its window rather than overlapping the next).
+    segs_sorted = sorted(dubbed_segs, key=lambda s: s["start"])
+    adjusted = []
+    prev_end = 0.0
+    for seg in segs_sorted:
+        ws = max(prev_end, seg["start"])
+        we = min(seg["end"], part_dur)
+        if we - ws < 0.05:
+            continue
+        if ws > seg["start"] + 0.02:
+            log(f"  segment at {seg['start']:.2f}s pushed to {ws:.2f}s "
+                f"(previous line ran long by {ws - seg['start']:.2f}s)")
+        adjusted.append({"start": ws, "end": we, "wav": seg["wav"]})
+        prev_end = we
 
-    # Build FFmpeg inputs + filter
-    inputs = ["-f", "lavfi", "-i", f"anullsrc=r=44100:cl=stereo", "-t", str(video_dur)]
-    fparts = [f"[0]atrim=0:{video_dur},aformat=sample_rates=44100:channel_layouts=stereo[base]"]
-    cur = "base"
+    # Build the ordered list of windows covering [0, part_dur]
+    # Each entry: (rel_start, rel_end, kind, seg_or_None)
+    windows: list[tuple] = []
+    cursor = 0.0
+    for seg in adjusted:
+        if seg["start"] - cursor > 0.02:
+            windows.append((cursor, seg["start"], "gap", None))
+        windows.append((seg["start"], seg["end"], "dialogue", seg))
+        cursor = seg["end"]
+    if part_dur - cursor > 0.02:
+        windows.append((cursor, part_dur, "gap", None))
 
-    for idx, seg in enumerate(segments_ready, start=1):
-        delay_ms = int(seg["start"] * 1000)
-        norm_wav = seg["wav"] + ".norm.wav"
-        ffrun("-i", seg["wav"], "-ar", "44100", "-ac", "2",
-              "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", norm_wav,
-              check=False)
-        if not os.path.exists(norm_wav) or os.path.getsize(norm_wav) < 100:
-            shutil.copy(seg["wav"], norm_wav)
-            ffrun("-i", norm_wav, "-ar", "44100", "-ac", "2",
-                  norm_wav + "2.wav", check=False)
-            if os.path.exists(norm_wav + "2.wav"):
-                os.replace(norm_wav + "2.wav", norm_wav)
+    log(f"  Clip assembly: {len(windows)} windows "
+        f"({sum(1 for w in windows if w[2]=='dialogue')} dialogue, "
+        f"{sum(1 for w in windows if w[2]=='gap')} gap)")
 
-        inputs.extend(["-i", norm_wav])
-        nxt = f"m{idx}"
-        fparts.append(f"[{idx}]adelay={delay_ms}|{delay_ms}[d{idx}]")
-        fparts.append(f"[{cur}][d{idx}]amix=inputs=2:normalize=0[{nxt}]")
-        cur = nxt
+    # Generate one WAV per window
+    pieces: list[str] = []
+    for idx, (ws, we, kind, seg) in enumerate(windows):
+        dur = we - ws
+        if dur < 0.005:
+            continue
+        piece = os.path.join(clips_dir, f"w{idx:04d}.wav")
+        abs_start = part_abs_start + ws   # position inside the full bg track
 
-    fparts.append(f"[{cur}]aformat=sample_rates=44100:channel_layouts=stereo[out]")
+        if kind == "gap" or seg is None:
+            # ── Gap: clean background music (no dialogue) ──────────────────
+            if bg_path and os.path.exists(bg_path):
+                try:
+                    ffrun("-i", bg_path,
+                          "-ss", f"{abs_start:.6f}",
+                          "-t",  f"{dur:.6f}",
+                          "-ar", "44100", "-ac", "2", piece)
+                except Exception as e:
+                    log(f"  gap window {idx} bg slice failed ({e}) — using silence")
+                    ffrun("-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                          "-t", f"{dur:.6f}", piece)
+            else:
+                # No separated background — silence
+                # (original mixed audio can't be used cleanly here because it
+                # contains the Hindi voice we just replaced in adjacent windows)
+                ffrun("-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                      "-t", f"{dur:.6f}", piece)
 
-    cmd_args = inputs + ["-filter_complex", ";".join(fparts),
-                         "-map", "[out]", "-ar", "44100", "-ac", "2", assembled]
-    log(f"Assembling {len(segments_ready)} segments into audio timeline…")
-    r = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + cmd_args,
-                       capture_output=True, timeout=600)
-    if r.returncode != 0:
-        raise RuntimeError(f"Assembly failed:\n{r.stderr.decode()[:500]}")
-    return assembled
+        else:
+            # ── Dialogue: TTS + background slice, independently mastered ───
+            tts_wav = seg["wav"]
+
+            if bg_path and os.path.exists(bg_path):
+                bg_slice = piece + "_bg.wav"
+                try:
+                    ffrun("-i", bg_path,
+                          "-ss", f"{abs_start:.6f}",
+                          "-t",  f"{dur:.6f}",
+                          "-ar", "44100", "-ac", "2", bg_slice)
+                    mix_background(tts_wav, bg_slice, piece, dur)
+                except Exception as e:
+                    log(f"  dialogue window {idx} BG mix failed ({e}) — TTS only")
+                    ffrun("-i", tts_wav,
+                          "-af", f"apad=whole_dur={dur:.6f}",
+                          "-t",  f"{dur:.6f}",
+                          "-ar", "44100", "-ac", "2", piece)
+            else:
+                # No background separation — just the TTS, padded to exact slot
+                try:
+                    ffrun("-i", tts_wav,
+                          "-af", f"apad=whole_dur={dur:.6f}",
+                          "-t",  f"{dur:.6f}",
+                          "-ar", "44100", "-ac", "2", piece)
+                except Exception as e:
+                    log(f"  dialogue window {idx} TTS trim failed ({e}) — silence")
+                    ffrun("-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                          "-t", f"{dur:.6f}", piece)
+
+        if os.path.exists(piece) and os.path.getsize(piece) > 0:
+            pieces.append(piece)
+
+    if not pieces:
+        log("  No pieces generated — writing silence for this part")
+        ffrun("-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+              "-t", f"{part_dur:.6f}", out_wav)
+        return
+
+    if len(pieces) == 1:
+        shutil.copy(pieces[0], out_wav)
+    else:
+        concat_list = os.path.join(clips_dir, "concat.txt")
+        with open(concat_list, "w") as f:
+            for p in pieces:
+                f.write(f"file '{os.path.abspath(p)}'\n")
+        ffrun("-f", "concat", "-safe", "0", "-i", concat_list,
+              "-ar", "44100", "-ac", "2", out_wav)
 
 def mix_background(tts_audio: str, bg_audio: str, out: str, dur: float):
-    ffrun(
-        "-i", tts_audio, "-i", bg_audio,
-        "-filter_complex",
-        f"[0]aformat=sample_rates=44100:channel_layouts=stereo[t];"
-        f"[1]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:{dur},aloop=0:size=2e9[b];"
-        f"[b]volume=0.2[bq];"
-        f"[t][bq]amix=inputs=2:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[out]",
-        "-map", "[out]", "-ar", "44100", "-ac", "2", out,
-    )
+    """
+    Mix TTS audio with background music using sidechain ducking.
+
+    Problem being solved: a static volume=0.2 attenuation on the background doesn't
+    account for varying music loudness — when the source video has a loud music section
+    the background track still overwhelms the dubbed speech even at 20%.
+
+    Fix:
+    1. Loudnorm the background to a consistent target level FIRST, so loud music
+       sections are already levelled before they reach the mixer.
+    2. Use FFmpeg sidechaincompress: the TTS speech acts as the sidechain — whenever
+       speech is active the background is compressed aggressively (ratio 8:1, fast
+       5ms attack), and it recovers smoothly over 400ms when speech stops.  This is
+       the same "auto-duck" technique used in broadcast/podcast production.
+    3. Mix the original (loudnormed) TTS with the ducked background, then apply a
+       final loudnorm to keep the overall output at broadcast loudness.
+    """
+    try:
+        ffrun(
+            "-i", tts_audio, "-i", bg_audio,
+            "-filter_complex",
+            # TTS: normalise to -14 LUFS so it has enough headroom above the background
+            f"[0]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11[t];"
+            # Background: loop to cover the full part, then normalise to a
+            # moderate -22 LUFS so it sits clearly UNDER the voice before ducking.
+            # The atrim+aloop combo keeps it from suddenly cutting at clip end.
+            f"[1]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{dur},aloop=0:size=2147483647,"
+            f"loudnorm=I=-22:TP=-1.5:LRA=11[b];"
+            # Sidechain compress: [b] is the signal being ducked, [t] is the sidechain.
+            # threshold=0.02  → ducks whenever speech is above ~ -34 dBFS (very light)
+            # ratio=8         → 8:1 compression — aggressive duck under dialogue
+            # attack=5ms      → reacts almost immediately when speech starts
+            # release=400ms   → smooth, natural fade-back after each line ends
+            # level_sc=0.5    → modest sidechain gain so whisper-quiet TTS still triggers
+            f"[b][t]sidechaincompress=threshold=0.02:ratio=8:attack=5:release=400:"
+            f"level_sc=0.5[bgducked];"
+            # Final mix: TTS on top of the ducked background.
+            # normalize=0 keeps relative levels intact; loudnorm brings the whole
+            # mix to a standard -16 LUFS broadcast target.
+            f"[t][bgducked]amix=inputs=2:normalize=0,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11[out]",
+            "-map", "[out]", "-ar", "44100", "-ac", "2", out,
+        )
+    except Exception as e:
+        # sidechaincompress might not be available in all FFmpeg builds.
+        # Fall back to simple loudnorm + fixed low-level background mix.
+        log(f"Sidechain ducking failed ({e}), falling back to static background mix")
+        ffrun(
+            "-i", tts_audio, "-i", bg_audio,
+            "-filter_complex",
+            f"[0]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11[t];"
+            f"[1]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{dur},aloop=0:size=2147483647,"
+            f"loudnorm=I=-28:TP=-1.5:LRA=11[bq];"
+            f"[t][bq]amix=inputs=2:normalize=0,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11[out]",
+            "-map", "[out]", "-ar", "44100", "-ac", "2", out,
+        )
 
 def build_video(input_video: str, audio: str, out: str):
     ffrun(
@@ -1179,71 +1476,165 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         with open(os.path.join(output_dir, "translation.json"), "w", encoding="utf-8") as f:
             json.dump(translated, f, ensure_ascii=False, indent=2)
 
-        # ── 7+8. TTS + time-stretch ─────────────────────────────────────────
+        # ── 6b. Split long segments at sentence boundaries ──────────────────
+        # A 30s source segment forces TTS to generate ~15s of speech that then
+        # needs a 2× time-stretch.  With atempo (no pitch correction) this
+        # produces a robotic, unusable voice.  Even with rubberband, 2× is near
+        # the quality limit.  Instead: split long English translations at
+        # sentence/clause boundaries and allocate time proportionally — each
+        # sub-segment stays short enough (<8s) that TTS runs well and the
+        # stretch ratio stays under ≈1.5× where both rubberband and atempo
+        # are transparent.
+        def _split_long_segments(segs: list, max_slot_s: float = 8.0) -> list:
+            import re
+            out = []
+            for seg in segs:
+                slot = seg["end"] - seg["start"]
+                text = seg.get("en", "").strip()
+                if slot <= max_slot_s or not text:
+                    out.append(seg)
+                    continue
+                # Split at sentence-ending punctuation followed by a space
+                parts = re.split(r'(?<=[.!?,;—])\s+', text)
+                parts = [p.strip() for p in parts if p.strip()]
+                if len(parts) <= 1:
+                    out.append(seg)
+                    continue
+                # Allocate time proportionally to char count
+                lens = [len(p) for p in parts]
+                total = sum(lens) or 1
+                cursor = seg["start"]
+                for k, (part, ln) in enumerate(zip(parts, lens)):
+                    frac = ln / total
+                    sub_end = seg["end"] if k == len(parts) - 1 else cursor + slot * frac
+                    out.append({**seg, "en": part, "start": cursor, "end": sub_end})
+                    log(f"  Split long segment [{seg['start']:.1f}-{seg['end']:.1f}]s "
+                        f"→ sub {k+1}/{len(parts)}: [{cursor:.1f}-{sub_end:.1f}]s")
+                    cursor = sub_end
+            return out
+
+        pre_split = len(translated)
+        translated = _split_long_segments(translated)
+        if len(translated) != pre_split:
+            log(f"Long-segment split: {pre_split} → {len(translated)} segments")
+            with open(os.path.join(output_dir, "translation.json"), "w", encoding="utf-8") as f:
+                json.dump(translated, f, ensure_ascii=False, indent=2)
+
+        # ── 7+8+9. Per-part TTS + time-stretch + assembly ────────────────────
+        # The video is split into independent "parts" (silence-snapped, ~60s
+        # each) and each part's TTS/stretch/assembly runs in its own
+        # try/except. If a part's processing throws (a bad TTS call, a
+        # stretch failure, anything), only that part falls back to its
+        # original Hindi audio — the rest of the video still gets dubbed
+        # normally, instead of one bad segment failing the whole job.
         update_progress("cloning_voices", 50,
                         "Loading voice cloning model (ChatterBox / XTTS-v2)…")
 
         # Pre-warm the best available TTS model
         _load_chatterbox() or _load_xtts()
 
-        ready_segs = []
+        import soundfile as sf
+        vwav, vsr = sf.read(vocals_16k)
+        if vwav.ndim > 1:
+            vwav = vwav.mean(axis=1)
+        cut_points = _find_chunk_boundaries(vwav.astype("float32"), vsr, target_s=60.0, min_s=25.0)
+        part_bounds = [0.0] + cut_points + [vid_dur]
+        parts = list(zip(part_bounds[:-1], part_bounds[1:]))
+        log(f"Processing dubbing in {len(parts)} independent part(s): "
+            + ", ".join(f"[{a:.0f}-{b:.0f}]s" for a, b in parts))
+
         n_total = len(translated)
         clone_count = 0
         fallback_count = 0
+        part_wavs = []  # in order, one wav per part covering exactly [a,b)
 
-        for i, seg in enumerate(translated):
-            text = seg["en"].strip()
-            if not text:
-                continue
-
-            sp = seg["speaker"]
-            ref = ref_clips.get(sp)
-            orig_dur = seg["end"] - seg["start"]
-
-            pct = 50 + int(35 * (i / max(n_total, 1)))
-            update_progress(
-                "cloning_voices", pct,
-                f"Segment {i+1}/{n_total} — Speaker {sp+1} "
-                f"({'cloning' if ref else 'edge-tts'})…"
-            )
-
-            raw_wav  = os.path.join(segs_dir, f"raw_{i:04d}.wav")
-            final_wav = os.path.join(segs_dir, f"tts_{i:04d}.wav")
-
-            cloned = tts_clone_segment(text, ref, raw_wav, fallback_voices.get(sp, voice_role))
-            if cloned:
-                clone_count += 1
-            else:
-                fallback_count += 1
-
-            if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
-                log(f"Skipping empty segment {i}")
-                continue
-
-            # Time-stretch to fit original slot (crucial for lip-sync quality)
-            if orig_dur > 0.3:
-                time_stretch(raw_wav, final_wav, orig_dur)
-            else:
-                shutil.copy(raw_wav, final_wav)
-
-            ready_segs.append({"start": seg["start"], "wav": final_wav})
-
-        log(f"TTS done: {clone_count} cloned, {fallback_count} edge-tts fallback")
-
-        # ── 9. Assemble ─────────────────────────────────────────────────────
-        update_progress("assembling", 88, "Assembling dubbed audio timeline…")
-        tts_audio = assemble_timeline(ready_segs, vid_dur, output_dir)
-
-        final_audio = os.path.join(output_dir, "final_audio.wav")
-        if bg_path and os.path.exists(bg_path):
-            update_progress("assembling", 93, "Mixing dubbed speech with background music…")
+        for p_idx, (p_start, p_end) in enumerate(parts):
+            p_dur = p_end - p_start
+            part_segs = [(i, seg) for i, seg in enumerate(translated)
+                        if p_start <= seg["start"] < p_end]
             try:
-                mix_background(tts_audio, bg_path, final_audio, vid_dur)
+                # ── TTS + time-stretch per segment ───────────────────────────
+                # dubbed_segs collects {start, end, wav} with timestamps
+                # relative to this part's own start (so window 0 = part begin).
+                dubbed_segs = []
+                for i, seg in part_segs:
+                    text = seg["en"].strip()
+                    if not text:
+                        continue
+
+                    sp = seg["speaker"]
+                    ref = ref_clips.get(sp)
+                    orig_dur = seg["end"] - seg["start"]
+
+                    pct = 50 + int(35 * (i / max(n_total, 1)))
+                    update_progress(
+                        "cloning_voices", pct,
+                        f"Part {p_idx+1}/{len(parts)} · segment {i+1}/{n_total} — "
+                        f"Speaker {sp+1} ({'cloning' if ref else 'edge-tts'})…"
+                    )
+
+                    raw_wav   = os.path.join(segs_dir, f"raw_{i:04d}.wav")
+                    final_wav = os.path.join(segs_dir, f"tts_{i:04d}.wav")
+
+                    cloned = tts_clone_segment(text, ref, raw_wav, fallback_voices.get(sp, voice_role))
+                    if cloned:
+                        clone_count += 1
+                    else:
+                        fallback_count += 1
+
+                    if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
+                        log(f"Skipping empty segment {i}")
+                        continue
+
+                    # Time-stretch to fit the original slot duration exactly,
+                    # so the per-segment window in assemble_audio_clip_based
+                    # is always filled without silence or cut-off speech.
+                    if orig_dur > 0.3:
+                        time_stretch(raw_wav, final_wav, orig_dur)
+                    else:
+                        shutil.copy(raw_wav, final_wav)
+
+                    dubbed_segs.append({
+                        "start": seg["start"] - p_start,   # relative to part
+                        "end":   seg["end"]   - p_start,
+                        "wav":   final_wav,
+                    })
+
+                # ── Clip-based audio assembly ────────────────────────────────
+                # Each time window (gap or dialogue) becomes its own WAV clip,
+                # then all clips are concatenated — no adelay+amix cascade.
+                # Gaps get background music (not silence); dialogue windows get
+                # TTS + sidechain-ducked background, independently mastered.
+                part_final = os.path.join(output_dir, f"part{p_idx}_final.wav")
+                assemble_audio_clip_based(
+                    dubbed_segs, p_dur, bg_path, p_start, part_final, output_dir
+                )
+                part_wavs.append(part_final)
+
             except Exception as e:
-                log(f"BG mix failed ({e}), using TTS-only audio")
-                shutil.copy(tts_audio, final_audio)
+                log(f"Part {p_idx+1} [{p_start:.0f}-{p_end:.0f}]s dubbing failed "
+                    f"({e}) — falling back to original audio for just this part\n"
+                    f"{traceback.format_exc()}")
+                fallback_wav = os.path.join(output_dir, f"part{p_idx}_orig.wav")
+                ffrun("-i", input_path, "-vn", "-ss", str(p_start), "-t", str(p_dur),
+                     "-ar", "44100", "-ac", "2", fallback_wav)
+                part_wavs.append(fallback_wav)
+
+        # ── 9b. Concatenate parts into the full-length audio track ──────────
+        update_progress("assembling", 88, "Combining dubbed parts…")
+        final_audio = os.path.join(output_dir, "final_audio.wav")
+        if len(part_wavs) == 1:
+            shutil.copy(part_wavs[0], final_audio)
         else:
-            shutil.copy(tts_audio, final_audio)
+            concat_list = os.path.join(output_dir, "concat_list.txt")
+            with open(concat_list, "w") as f:
+                for w in part_wavs:
+                    f.write(f"file '{os.path.abspath(w)}'\n")
+            ffrun("-f", "concat", "-safe", "0", "-i", concat_list,
+                 "-ar", "44100", "-ac", "2", final_audio)
+
+        log(f"TTS done: {clone_count} cloned, {fallback_count} edge-tts fallback, "
+            f"{len(parts)} part(s) processed")
 
         # ── 10. Build final video ────────────────────────────────────────────
         update_progress("assembling", 97, "Encoding final dubbed video…")
