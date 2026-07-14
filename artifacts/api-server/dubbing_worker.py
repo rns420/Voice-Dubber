@@ -962,42 +962,62 @@ def translate_segments(segments: list) -> list[dict]:
     return results
 
 # ── Stage 7: TTS with voice cloning ─────────────────────────────────────────
-_chatterbox_model = None
+# Each worker thread gets its OWN model instance so all clips can generate
+# speech simultaneously with no lock.  _model_init_lock only serialises the
+# one-time per-thread load so multiple threads don't hit the disk/download at
+# the exact same moment; once loaded, inference is fully parallel.
+import threading as _threading_module
+_thread_local    = _threading_module.local()
+_model_init_lock = _threading_module.Lock()
+_xtts_broken     = False   # set True globally the first time XTTS fails to load
 
 def _load_chatterbox():
-    global _chatterbox_model
-    if _chatterbox_model is not None:
-        return _chatterbox_model
-    try:
-        from chatterbox.tts import ChatterboxTTS
-        log("Loading ChatterBox TTS (downloads ~1.2 GB on first run)…")
-        _chatterbox_model = ChatterboxTTS.from_pretrained(device=_DEVICE)
-        log("ChatterBox ready")
-        return _chatterbox_model
-    except Exception as e:
-        log(f"ChatterBox unavailable: {e}")
-        return None
-
-_xtts_model = None
-_xtts_broken = False  # cache import/load failure so we don't retry a doomed model every segment
+    """Return this thread's own ChatterboxTTS instance, loading it if needed."""
+    if getattr(_thread_local, "chatterbox", None) is not None:
+        return _thread_local.chatterbox
+    with _model_init_lock:
+        # Double-check after acquiring lock (another thread may have raced here)
+        if getattr(_thread_local, "chatterbox", None) is not None:
+            return _thread_local.chatterbox
+        try:
+            from chatterbox.tts import ChatterboxTTS
+            log(f"[thread {_threading_module.current_thread().name}] "
+                "Loading ChatterBox TTS…")
+            _thread_local.chatterbox = ChatterboxTTS.from_pretrained(device=_DEVICE)
+            log(f"[thread {_threading_module.current_thread().name}] ChatterBox ready")
+            return _thread_local.chatterbox
+        except Exception as e:
+            log(f"ChatterBox unavailable: {e}")
+            _thread_local.chatterbox = None
+            return None
 
 def _load_xtts():
-    global _xtts_model, _xtts_broken
+    """Return this thread's own XTTS-v2 instance, loading it if needed."""
+    global _xtts_broken
     if _xtts_broken:
         return None
-    if _xtts_model is not None:
-        return _xtts_model
-    try:
-        os.environ.setdefault("COQUI_TOS_AGREED", "1")
-        from TTS.api import TTS as CoquiTTS
-        log("Loading Coqui XTTS-v2 (downloads ~1.9 GB on first run)…")
-        _xtts_model = CoquiTTS("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
-        log("XTTS-v2 ready")
-        return _xtts_model
-    except Exception as e:
-        log(f"XTTS-v2 unavailable, disabling for this job: {e}")
-        _xtts_broken = True
-        return None
+    if getattr(_thread_local, "xtts", None) is not None:
+        return _thread_local.xtts
+    with _model_init_lock:
+        if _xtts_broken:
+            return None
+        if getattr(_thread_local, "xtts", None) is not None:
+            return _thread_local.xtts
+        try:
+            os.environ.setdefault("COQUI_TOS_AGREED", "1")
+            from TTS.api import TTS as CoquiTTS
+            log(f"[thread {_threading_module.current_thread().name}] "
+                "Loading Coqui XTTS-v2…")
+            _thread_local.xtts = CoquiTTS(
+                "tts_models/multilingual/multi-dataset/xtts_v2", gpu=False
+            )
+            log(f"[thread {_threading_module.current_thread().name}] XTTS-v2 ready")
+            return _thread_local.xtts
+        except Exception as e:
+            log(f"XTTS-v2 unavailable, disabling for this job: {e}")
+            _xtts_broken = True
+            _thread_local.xtts = None
+            return None
 
 # A diverse pool used to give each detected character their own distinct
 # emergency-fallback voice (only used on segments where cloning fails outright).
@@ -1483,8 +1503,9 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         #         naturally and stretch ratios stay near 1×.
         #
         # STEP B  Process every clip in parallel with a ThreadPoolExecutor.
-        #         • TTS calls (ChatterBox/XTTS-v2) are serialized via a Lock
-        #           because the model is shared and not thread-safe.
+        #         • Every worker thread has its OWN TTS model instance
+        #           (thread-local via _thread_local).  No lock — all clips
+        #           generate speech at the same time.
         #         • FFmpeg time-stretch and mix subprocesses are independent
         #           OS processes — they run fully in parallel across workers.
         #         • If a clip fails entirely, only that clip falls back to
@@ -1492,7 +1513,6 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
         #
         # STEP C  Concatenate clip WAVs in timestamp order → final audio.
 
-        import threading
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         CLIP_S      = 9.0                                    # target clip length (seconds)
@@ -1534,8 +1554,7 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
             f"{n_total} segments, {MAX_WORKERS} parallel workers")
 
         # ── Thread-safe shared state ──────────────────────────────────────────
-        _tts_lock    = threading.Lock()   # one TTS call at a time
-        _stats_lock  = threading.Lock()
+        _stats_lock    = _threading_module.Lock()
         clone_count    = 0
         fallback_count = 0
 
@@ -1544,9 +1563,26 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
             """
             TTS → time-stretch → mix for every segment in this clip.
             Returns the path to the assembled clip WAV.
-            FFmpeg subprocesses inside here run in parallel across threads.
+
+            Each thread owns its OWN TTS model instance (loaded on first call
+            via _load_chatterbox/_load_xtts into thread-local storage).
+            _model_init_lock inside those loaders serialises the one-time
+            disk/download — once loaded inference is fully lock-free so all
+            clips generate speech simultaneously.
+            FFmpeg stretch + mix subprocesses are also fully parallel.
             """
             nonlocal clone_count, fallback_count
+
+            # Preload this thread's TTS model before processing any segments.
+            # _model_init_lock inside _load_chatterbox/_load_xtts means only
+            # one thread hits disk at a time; after the first call per thread
+            # the model is cached in _thread_local and this returns instantly.
+            try:
+                import torch as _t
+                _t.set_num_threads(1)   # prevent per-thread BLAS fan-out fighting
+            except Exception:
+                pass
+            _load_chatterbox() or _load_xtts()
 
             clip_start = clip_segs[0]["start"]
             clip_end   = clip_segs[-1]["end"]
@@ -1566,17 +1602,17 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
                 raw_wav   = os.path.join(segs_dir, f"raw_{si:04d}.wav")
                 final_wav = os.path.join(segs_dir, f"tts_{si:04d}.wav")
 
-                # TTS must be serialized — model is shared, not thread-safe
-                with _tts_lock:
-                    update_progress(
-                        "cloning_voices",
-                        50 + int(40 * (clip_idx / max(n_clips, 1))),
-                        f"Clip {clip_idx+1}/{n_clips} · Speaker {sp+1} dubbing…"
-                    )
-                    cloned = tts_clone_segment(
-                        text, ref, raw_wav,
-                        fallback_voices.get(sp, voice_role)
-                    )
+                # No global TTS lock — each thread uses its own model instance.
+                # _stats_lock guards only the shared counters below.
+                update_progress(
+                    "cloning_voices",
+                    50 + int(40 * (clip_idx / max(n_clips, 1))),
+                    f"Clip {clip_idx+1}/{n_clips} · Speaker {sp+1} dubbing…"
+                )
+                cloned = tts_clone_segment(
+                    text, ref, raw_wav,
+                    fallback_voices.get(sp, voice_role)
+                )
 
                 with _stats_lock:
                     if cloned:

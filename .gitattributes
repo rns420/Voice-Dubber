@@ -6,3 +6,4 @@ artifacts/api-server/uploads/6c314fe3-41d6-4d09-9c97-91e6f7acb3f9.mp4 filter=lfs
 artifacts/api-server/jobs/989ec255-ffac-4514-b658-f519f65e8aed/dubbed_6dc0de7d-04fc-4623-8ee0-f29c5eb043e5.mp4 filter=lfs diff=lfs merge=lfs -text
 artifacts/api-server/uploads/45d0664c-1745-44ca-89df-5d52c3c96adf.mp4 filter=lfs diff=lfs merge=lfs -text
 artifacts/api-server/uploads/6dc0de7d-04fc-4623-8ee0-f29c5eb043e5.mp4 filter=lfs diff=lfs merge=lfs -text
+artifacts/api-server/uploads/8da9d0c2-31e2-42da-a772-4bae2cbbcec3.mp4 filter=lfs diff=lfs merge=lfs -text

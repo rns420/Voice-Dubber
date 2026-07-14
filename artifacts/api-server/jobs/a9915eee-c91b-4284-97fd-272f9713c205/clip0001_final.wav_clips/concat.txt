@@ -1,0 +1,3 @@
+file '/home/runner/workspace/artifacts/api-server/jobs/a9915eee-c91b-4284-97fd-272f9713c205/clip0001_final.wav_clips/w0000.wav'
+file '/home/runner/workspace/artifacts/api-server/jobs/a9915eee-c91b-4284-97fd-272f9713c205/clip0001_final.wav_clips/w0001.wav'
+file '/home/runner/workspace/artifacts/api-server/jobs/a9915eee-c91b-4284-97fd-272f9713c205/clip0001_final.wav_clips/w0002.wav'
