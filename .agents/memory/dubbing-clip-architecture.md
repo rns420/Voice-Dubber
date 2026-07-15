@@ -23,6 +23,20 @@ description: The dubbing pipeline processes the full video in one pass — no cl
 - Segments have absolute timeline positions; `part_abs_start=0.0`
 - Gap windows filled with background music slice; dialogue windows use sidechain ducking
 
+## Stretch quality guard (critical)
+
+**MAX_SLOWDOWN = 1.7×  (TEMPO_FLOOR ≈ 0.588)**
+
+Whisper sometimes groups a long continuous Hindi utterance into one 10–20s segment.
+The English TTS generates 5–7s of natural speech for that text.
+Without a cap, rubberband stretches at tempo=0.35 (2.86× slowdown) → sounds completely robotic.
+
+Fix in `time_stretch()`: if unclamped ratio < TEMPO_FLOOR, cap at TEMPO_FLOOR,
+apply rubberband at that rate, then `apad=whole_dur={target_sec}` to pad the remaining
+gap with silence → assembler fills silence with background music automatically.
+
+**Why:** Confirmed on job 1ff1286b, seg 12 (30.0–46.54s): raw TTS 5.78s stretched to 16.54s = 0.35× tempo. Audible as extreme slow-motion robot voice.
+
 ## Key decisions
 
 **Why clips were removed:**
@@ -36,7 +50,7 @@ description: The dubbing pipeline processes the full video in one pass — no cl
 - `_model_load_lock` prevents concurrent downloads; `_tts_inference_lock` serialises inference
 - Real parallelism: FFmpeg stretch/mix via `_stretch_pool` overlaps with TTS on the next segment
 
-**Timeout guards:**
-- Whisper: `_run_whisper_safe()` runs generator in thread, timeout = max(300s, 6× chunk duration)
-- TTS inference: `_TTS_INFERENCE_TIMEOUT = 180s` per segment via ThreadPoolExecutor future
-- edge-tts: `asyncio.wait_for(..., timeout=45)`
+**Why log() writes to worker.log:**
+- The Python worker prints to stdout captured by the Node.js subprocess — never persisted
+- Set `LOG_FILE = output_dir/worker.log` at the top of `run_dubbing()` so every log() call
+  also appends to disk → debuggable after job completes

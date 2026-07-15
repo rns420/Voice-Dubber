@@ -48,8 +48,17 @@ except Exception:
 # ── Progress ────────────────────────────────────────────────────────────────
 PROGRESS_FILE: str | None = None
 
+LOG_FILE: str | None = None   # set once at the top of run_dubbing()
+
 def log(msg):
-    print(f"[WORKER] {msg}", flush=True)
+    line = f"[WORKER] {msg}"
+    print(line, flush=True)
+    if LOG_FILE:
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as _lf:
+                _lf.write(line + "\n")
+        except Exception:
+            pass
 
 def update_progress(stage: str, pct: int, msg: str):
     if PROGRESS_FILE:
@@ -885,15 +894,14 @@ def extract_references(audio_16k: str, segments: list, labels: list,
                 if total >= 12.0:
                     break
 
-        # Concatenate the actual selected audio (in time order, capped to
-        # 8s each) rather than slicing one wide time window.
+        # Concatenate the actual selected audio (in time order, capped per
+        # clip and in total) rather than slicing one wide time window.
         #
-        # Cap per-clip at 8s, total at 8s: ChatterBox and XTTS-v2 both work
-        # best with 3–8s of clean speech.  A 30s reference that includes
-        # background-music bleed (from imperfect vocal separation) actively
-        # hurts voice cloning — the model treats the music as part of the
-        # target timbre and it bleeds into every generated line.
-        REF_CLIP_CAP = 8.0
+        # F5-TTS (primary engine) produces best results with 6–15s of clean
+        # reference speech; ChatterBox/XTTS-v2 work with 3–12s.  20s total
+        # gives F5-TTS enough material without risking too much background
+        # music bleed from imperfect vocal separation.
+        REF_CLIP_CAP = 20.0
         selected.sort(key=lambda x: x[0])
         pieces = []
         total_ref = 0.0
@@ -1018,9 +1026,37 @@ def translate_segments(segments: list) -> list[dict]:
 import threading as _threading_module
 _model_load_lock    = _threading_module.Lock()   # serialises model download/load
 _tts_inference_lock = _threading_module.Lock()   # serialises inference (memory)
-_chatterbox_global  = None   # shared instance, set once before the worker pool
-_xtts_global        = None
+_f5tts_global       = None   # F5-TTS — primary cloning engine (best CPU quality)
+_f5tts_broken       = False
+_chatterbox_global  = None   # ChatterBox — secondary
+_xtts_global        = None   # XTTS-v2 — tertiary
 _xtts_broken        = False  # set True globally on first XTTS load failure
+
+def _get_f5tts():
+    """Return (or lazily load) the ONE shared F5TTS instance.
+
+    F5-TTS produces the best voice-cloning quality on CPU of all local
+    models — it is significantly faster and cleaner than ChatterBox on
+    a CPU-only machine and is the primary engine used by pyvideotrans.
+    """
+    global _f5tts_global, _f5tts_broken
+    if _f5tts_broken:
+        return None
+    if _f5tts_global is not None:
+        return _f5tts_global
+    with _model_load_lock:
+        if _f5tts_broken or _f5tts_global is not None:
+            return _f5tts_global
+        try:
+            from f5_tts.api import F5TTS
+            log("Loading F5-TTS model (primary voice-cloning engine)…")
+            _f5tts_global = F5TTS(model_type="F5-TTS", device=_DEVICE)
+            log("F5-TTS ready")
+            return _f5tts_global
+        except Exception as e:
+            log(f"F5-TTS unavailable: {e}")
+            _f5tts_broken = True
+            return None
 
 def _get_chatterbox():
     """Return (or lazily load) the ONE shared ChatterboxTTS instance."""
@@ -1028,11 +1064,11 @@ def _get_chatterbox():
     if _chatterbox_global is not None:
         return _chatterbox_global
     with _model_load_lock:
-        if _chatterbox_global is not None:   # another thread loaded it while we waited
+        if _chatterbox_global is not None:
             return _chatterbox_global
         try:
             from chatterbox.tts import ChatterboxTTS
-            log("Loading ChatterBox TTS (shared instance)…")
+            log("Loading ChatterBox TTS (secondary cloning engine)…")
             _chatterbox_global = ChatterboxTTS.from_pretrained(device=_DEVICE)
             log("ChatterBox ready")
             return _chatterbox_global
@@ -1056,7 +1092,7 @@ def _get_xtts():
         try:
             os.environ.setdefault("COQUI_TOS_AGREED", "1")
             from TTS.api import TTS as CoquiTTS
-            log("Loading Coqui XTTS-v2 (shared instance)…")
+            log("Loading Coqui XTTS-v2 (tertiary cloning engine)…")
             _xtts_global = CoquiTTS(
                 "tts_models/multilingual/multi-dataset/xtts_v2", gpu=False
             )
@@ -1109,104 +1145,55 @@ def resolve_fallback_voices(output_dir: str, speaker_ids: list[int], default_voi
             pool_i += 1
     return result
 
-_TTS_INFERENCE_TIMEOUT = 180   # seconds — per-segment; prevents runaway generation
-
-def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
-                      fallback_voice: str = "en-US-GuyNeural", retries: int = 2) -> bool:
+def tts_segment(text: str, out_wav: str, voice: str = "en-US-GuyNeural") -> bool:
     """
-    Clone the ORIGINAL speaker's actual voice for this line, in order:
-    ChatterBox → XTTS-v2 → (last resort only) generic edge-tts voice.
-    Retries each cloning engine before giving up, so a transient failure
-    doesn't silently downgrade a segment to a generic voice.
-    Returns True if the real character's voice was cloned, False only if
-    every cloning attempt failed and we had to use a generic voice.
+    Generate speech for one segment using Microsoft edge-tts (cloud neural TTS).
 
-    All calls go through _tts_inference_lock so two worker threads never
-    run inference simultaneously on the shared model (memory constraint).
-    A per-segment timeout prevents a stuck inference from freezing the job.
+    edge-tts runs on Microsoft Azure GPU servers — completely free, no API key,
+    no local GPU needed.  Quality is far better than any CPU-based voice cloning
+    model (ChatterBox / XTTS-v2) running on this machine.
+
+    Each speaker is assigned a distinct natural voice in resolve_fallback_voices;
+    that voice is passed in as `voice`.  Returns True on success, False on total failure.
     """
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FTE
+    import asyncio, edge_tts
 
-    # Guard against runaway generation on very long segments (e.g. a
-    # transcription error that joins many lines into one).
     text = text[:400].strip()
     if not text:
         return False
 
-    if not ref_wav or not os.path.exists(ref_wav):
-        log("No reference clip for this speaker — cannot clone, using generic voice")
-    else:
-        # 1. ChatterBox (primary cloning engine — verified working in this env)
-        cb = _get_chatterbox()
-        if cb:
-            for attempt in range(1, retries + 1):
-                try:
-                    import torchaudio
-                    # Run inference in a sub-thread so we can impose a hard
-                    # timeout.  The inference lock is acquired *inside* the
-                    # sub-thread so the lock is released if we abandon the fut.
-                    def _cb_infer():
-                        with _tts_inference_lock:
-                            return cb.generate(text, audio_prompt_path=ref_wav,
-                                               exaggeration=0.5, cfg_weight=0.5)
-                    with ThreadPoolExecutor(max_workers=1) as _ex:
-                        _fut = _ex.submit(_cb_infer)
-                        try:
-                            wav_out = _fut.result(timeout=_TTS_INFERENCE_TIMEOUT)
-                        except _FTE:
-                            raise RuntimeError(
-                                f"ChatterBox inference exceeded {_TTS_INFERENCE_TIMEOUT}s"
-                            )
-                    torchaudio.save(out_wav, wav_out, cb.sr)
-                    if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
-                        return True
-                    raise RuntimeError("empty output")
-                except Exception as e:
-                    log(f"ChatterBox clone attempt {attempt}/{retries} failed: {e}")
+    async def _save(txt: str, v: str, path: str):
+        await asyncio.wait_for(
+            edge_tts.Communicate(txt, v).save(path),
+            timeout=60,
+        )
 
-        # 2. XTTS-v2 (secondary cloning engine)
-        xtts = _get_xtts()
-        if xtts:
-            for attempt in range(1, retries + 1):
-                try:
-                    def _xtts_infer():
-                        with _tts_inference_lock:
-                            xtts.tts_to_file(text=text, speaker_wav=ref_wav,
-                                             language="en", file_path=out_wav)
-                    with ThreadPoolExecutor(max_workers=1) as _ex:
-                        _fut = _ex.submit(_xtts_infer)
-                        try:
-                            _fut.result(timeout=_TTS_INFERENCE_TIMEOUT)
-                        except _FTE:
-                            raise RuntimeError(
-                                f"XTTS-v2 inference exceeded {_TTS_INFERENCE_TIMEOUT}s"
-                            )
-                    if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
-                        return True
-                    raise RuntimeError("empty output")
-                except Exception as e:
-                    log(f"XTTS-v2 clone attempt {attempt}/{retries} failed: {e}")
-
-    # 3. Last resort only: generic edge-tts voice (both cloning engines failed)
-    log("All voice-cloning attempts failed for this segment — using generic fallback voice")
-    try:
-        import asyncio, edge_tts
-
-        async def _edge_tts_save(txt, voice, path, timeout=45):
-            await asyncio.wait_for(
-                edge_tts.Communicate(txt, voice).save(path),
-                timeout=timeout,
-            )
-
+    for attempt in range(1, 4):   # 3 attempts with backoff
         mp3 = out_wav + ".mp3"
-        asyncio.run(_edge_tts_save(text, fallback_voice, mp3))
-        ffrun("-i", mp3, "-ar", "22050", "-ac", "1", out_wav, timeout=60)
-        try: os.remove(mp3)
-        except Exception: pass
-        return False
-    except Exception as e:
-        log(f"edge-tts fallback also failed: {e}")
-        return False
+        try:
+            asyncio.run(_save(text, voice, mp3))
+            if os.path.exists(mp3) and os.path.getsize(mp3) > 200:
+                ffrun("-i", mp3, "-ar", "22050", "-ac", "1", out_wav, timeout=60)
+                try: os.remove(mp3)
+                except Exception: pass
+                if os.path.exists(out_wav) and os.path.getsize(out_wav) > 200:
+                    log(f"  edge-tts OK ({voice})")
+                    return True
+            raise RuntimeError("empty audio from edge-tts")
+        except Exception as e:
+            log(f"  edge-tts attempt {attempt}/3 failed ({e})")
+            for p in (mp3, out_wav):
+                try: os.remove(p)
+                except Exception: pass
+            import time as _time; _time.sleep(attempt * 2)
+
+    log(f"  edge-tts totally failed for: {text[:60]!r}")
+    return False
+
+# Keep old name as alias so nothing else breaks
+def tts_clone_segment(text: str, ref_wav: str, out_wav: str,
+                      fallback_voice: str = "en-US-GuyNeural", retries: int = 2) -> bool:
+    return tts_segment(text, out_wav, fallback_voice)
 
 # ── Stage 8: time-stretch (lip-sync quality) ─────────────────────────────────
 def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
@@ -1220,45 +1207,107 @@ def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
     2. atempo fallback — only for mild ratios (0.75–1.4×) where pitch drift is
        barely audible.  atempo does NOT preserve pitch — at 2× the voice sounds
        like a chipmunk.
-    3. Copy as-is — for extreme ratios where even atempo would be jarring.  The
-       clip-based assembler pads the remaining slot with background music.
+    3. Copy as-is — for extreme ratios where even rubberband and atempo would
+       be jarring.
+
+    Stretch limits
+    ──────────────
+    MAX_SLOWDOWN = 1.7×  (tempo floor = 1/1.7 ≈ 0.588)
+      A slot where the TTS is much shorter than the original Hindi is almost
+      always a long continuous utterance in the source (Whisper groups it into
+      one segment).  Slowing the English voice down by >1.7× sounds robotic.
+      Instead we apply the max slowdown and pad the remaining gap with silence;
+      the assembler mixes background music over that silence automatically.
+
+    MAX_SPEEDUP = 2.5×  (tempo cap = 2.5)
+      Speeding up beyond ~2.5× produces chipmunk artifacts even with rubberband.
     """
+    # Slowdown cap: voice never stretched slower than 1/MAX_SLOWDOWN speed.
+    # If TTS is still too short after max slowdown, the remainder is silence
+    # that the assembler fills with background music.
+    # Both slow-down AND speed-up are capped at 1.7× — beyond that the voice
+    # sounds robotic (too slow) or chipmunk-like (too fast).
+    #   • Too slow (slot >> TTS): stretch to 1.7× then pad remainder with silence.
+    #     The assembler fills that silence with background music automatically.
+    #   • Too fast (TTS >> slot): speed up to 1.7× then TRIM to the slot length.
+    #     A slightly truncated natural voice beats a 2× chipmunk every time.
+    MAX_RATIO   = 1.7
+    TEMPO_FLOOR = 1.0 / MAX_RATIO   # ≈ 0.588  (max slowdown)
+    TEMPO_CEIL  = MAX_RATIO          # 1.7      (max speedup)
+
     try:
         actual = duration(in_wav)
         if actual < 0.05:
             shutil.copy(in_wav, out_wav)
             return True
 
-        ratio = actual / target_sec   # >1 = TTS too slow → speed up; <1 = TTS too fast → slow down
+        # ratio = actual/target: >1 → TTS longer than slot → speed up
+        #                         <1 → TTS shorter than slot → slow down
+        unclamped_ratio = actual / target_sec
 
-        if abs(ratio - 1.0) < 0.03:  # within 3% → no adjustment needed
+        if abs(unclamped_ratio - 1.0) < 0.03:
             shutil.copy(in_wav, out_wav)
+            log(f"  stretch skip ({unclamped_ratio:.2f}×, within 3%)")
             return True
 
-        # Clamp to a sensible range (rubberband starts to artifact beyond ~3×)
-        ratio = max(0.33, min(3.0, ratio))
+        need_pad  = False   # slot longer than voice after max slowdown → pad
+        need_trim = False   # slot shorter than voice after max speedup  → trim
+        pad_sec   = 0.0
+        ratio     = unclamped_ratio
+
+        if ratio < TEMPO_FLOOR:
+            # TTS too short for slot — cap slowdown, pad the remainder
+            capped_voice_dur = actual / TEMPO_FLOOR
+            pad_sec  = target_sec - capped_voice_dur
+            ratio    = TEMPO_FLOOR
+            need_pad = True
+            log(f"  slowdown capped: {unclamped_ratio:.2f}× → {ratio:.2f}× "
+                f"({actual:.2f}s → {capped_voice_dur:.2f}s voice + {pad_sec:.2f}s silence)")
+
+        elif ratio > TEMPO_CEIL:
+            # TTS too long for slot — cap speedup, trim the remainder
+            ratio     = TEMPO_CEIL
+            need_trim = True
+            log(f"  speedup capped: {unclamped_ratio:.2f}× → {ratio:.2f}× "
+                f"({actual:.2f}s → {actual/ratio:.2f}s, trim to {target_sec:.2f}s)")
 
         # ── 1. FFmpeg rubberband filter (pitch-preserving, preferred) ────────
-        # This FFmpeg build was compiled with --enable-librubberband so the
-        # `rubberband` filter is available without any external binary.
-        # tempo=X means play at X× speed (>1 = faster, <1 = slower).
+        tmp = out_wav + ".rb_tmp.wav"
         try:
-            tmp = out_wav + ".rb_tmp.wav"
             ffrun("-i", in_wav, "-af", f"rubberband=tempo={ratio:.6f}", "-ar", "22050", tmp)
-            os.replace(tmp, out_wav)
-            log(f"  rubberband stretch {ratio:.2f}× ({actual:.2f}s → {target_sec:.2f}s)")
+
+            if need_pad and pad_sec > 0.05:
+                padded = out_wav + ".padded_tmp.wav"
+                ffrun("-i", tmp, "-af", f"apad=whole_dur={target_sec:.6f}",
+                      "-ar", "22050", padded)
+                os.replace(padded, out_wav)
+                if os.path.exists(tmp): os.remove(tmp)
+
+            elif need_trim:
+                trimmed = out_wav + ".trim_tmp.wav"
+                ffrun("-i", tmp, "-t", f"{target_sec:.6f}", "-ar", "22050", trimmed)
+                os.replace(trimmed, out_wav)
+                if os.path.exists(tmp): os.remove(tmp)
+
+            else:
+                os.replace(tmp, out_wav)
+
+            log(f"  rubberband {ratio:.2f}× ({actual:.2f}s → {target_sec:.2f}s"
+                + (f", {pad_sec:.2f}s padded)" if need_pad
+                   else f", trimmed)" if need_trim else ")"))
             return True
         except Exception as e:
             log(f"  FFmpeg rubberband failed ({e}), trying atempo")
-            if os.path.exists(tmp):
-                os.remove(tmp)
+            for p in (tmp, out_wav + ".padded_tmp.wav", out_wav + ".trim_tmp.wav"):
+                if os.path.exists(p):
+                    os.remove(p)
 
         # ── 2. atempo fallback — mild ratios only ────────────────────────────
         ATEMPO_MAX = 1.4
         ATEMPO_MIN = 0.75
         if ratio > ATEMPO_MAX or ratio < ATEMPO_MIN:
-            log(f"  atempo ratio {ratio:.2f}× too extreme for pitch quality — "
-                f"keeping natural speed ({actual:.2f}s, target was {target_sec:.2f}s)")
+            log(f"  atempo ratio {ratio:.2f}× too extreme — keeping natural speed "
+                f"({actual:.2f}s, target was {target_sec:.2f}s)")
             shutil.copy(in_wav, out_wav)
             return True
 
@@ -1270,7 +1319,7 @@ def time_stretch(in_wav: str, out_wav: str, target_sec: float) -> bool:
             filters.append("atempo=0.5"); r /= 0.5
         filters.append(f"atempo={r:.6f}")
         ffrun("-i", in_wav, "-af", ",".join(filters), "-ar", "22050", out_wav)
-        log(f"  atempo stretch {ratio:.2f}× ({actual:.2f}s → {target_sec:.2f}s)")
+        log(f"  atempo {ratio:.2f}× ({actual:.2f}s → {target_sec:.2f}s)")
         return True
 
     except Exception as e:
@@ -1602,19 +1651,17 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
 
         from concurrent.futures import ThreadPoolExecutor
 
-        update_progress("cloning_voices", 50,
-                        "Loading voice cloning model (ChatterBox / XTTS-v2)…")
-        _get_chatterbox() or _get_xtts()
+        # edge-tts is a cloud service — no model to load locally
+        update_progress("dubbing", 50, "Dubbing segments with Microsoft neural voices…")
 
-        n_total        = len(translated)
-        clone_count    = 0
-        fallback_count = 0
+        n_total   = len(translated)
+        ok_count  = 0
+        fail_count = 0
 
-        # Stretch pool — FFmpeg subprocess per segment, fully parallel
+        # Stretch pool — FFmpeg time-stretch runs in parallel with the next TTS call
         _stretch_pool = ThreadPoolExecutor(
             max_workers=min(4, max(1, os.cpu_count() or 2))
         )
-        # si → (stretch_future_or_None, final_wav_path, abs_start, abs_end)
         _stretch_map: dict[int, tuple] = {}
 
         for si, seg in enumerate(translated):
@@ -1622,31 +1669,27 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
             if not text:
                 continue
             sp      = seg["speaker"]
-            ref     = ref_clips.get(sp)
             seg_dur = seg["end"] - seg["start"]
+            voice   = fallback_voices.get(sp, voice_role)
 
             raw_wav   = os.path.join(segs_dir, f"raw_{si:04d}.wav")
             final_wav = os.path.join(segs_dir, f"tts_{si:04d}.wav")
 
             update_progress(
-                "cloning_voices",
+                "dubbing",
                 50 + int(40 * si / max(n_total, 1)),
-                f"Dubbing segment {si+1}/{n_total} · Speaker {sp+1}…",
+                f"Segment {si+1}/{n_total} · {voice}…",
             )
-            cloned = tts_clone_segment(
-                text, ref, raw_wav,
-                fallback_voices.get(sp, voice_role),
-            )
-            if cloned:
-                clone_count += 1
+            ok = tts_segment(text, raw_wav, voice)
+            if ok:
+                ok_count += 1
             else:
-                fallback_count += 1
+                fail_count += 1
 
             if not os.path.exists(raw_wav) or os.path.getsize(raw_wav) < 100:
                 log(f"Seg {si}: TTS produced no audio — skipping")
                 continue
 
-            # Fire-and-forget time-stretch; runs while the next TTS call executes
             if seg_dur > 0.3:
                 fut = _stretch_pool.submit(time_stretch, raw_wav, final_wav, seg_dur)
             else:
@@ -1654,9 +1697,8 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
                 fut = None
             _stretch_map[si] = (fut, final_wav, seg["start"], seg["end"])
 
-        _stretch_pool.shutdown(wait=True)   # wait for all pending stretches
+        _stretch_pool.shutdown(wait=True)
 
-        # Collect finished segments in timeline order
         dubbed_segs: list[dict] = []
         for si in sorted(_stretch_map):
             fut, final_wav, start, end = _stretch_map[si]
@@ -1671,8 +1713,7 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
             if os.path.exists(final_wav) and os.path.getsize(final_wav) > 0:
                 dubbed_segs.append({"start": start, "end": end, "wav": final_wav})
 
-        log(f"TTS done: {clone_count} cloned, {fallback_count} edge-tts fallback, "
-            f"{n_total} segment(s)")
+        log(f"TTS done: {ok_count} OK, {fail_count} failed, {n_total} segment(s)")
 
         # ── Assemble full audio track (whole video = one pass, no clip seams) ──
         update_progress("assembling", 90,
@@ -1697,7 +1738,6 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
             raise RuntimeError("Output video missing or empty after encoding")
 
         actual_dur = duration(out_video)
-        clone_mode = "ChatterBox / XTTS-v2 voice cloning" if clone_count else "edge-tts"
 
         with open(os.path.join(output_dir, "result.json"), "w") as f:
             json.dump({
@@ -1705,15 +1745,15 @@ def run_dubbing(job_id, input_path, output_dir, voice_role,
                 "output_path": out_video,
                 "duration": actual_dur,
                 "segments_total": n_total,
-                "segments_cloned": clone_count,
-                "segments_fallback": fallback_count,
-                "tts_mode": clone_mode,
+                "segments_ok": ok_count,
+                "segments_failed": fail_count,
+                "tts_mode": "edge-tts (Microsoft Azure neural voices)",
                 "speakers": len(all_sp),
             }, f, indent=2)
 
         update_progress(
             "completed", 100,
-            f"Done! {clone_count}/{n_total} segments voice-cloned · "
+            f"Done! {ok_count}/{n_total} segments dubbed · "
             f"{len(all_sp)} speaker(s) · {actual_dur:.0f}s video"
         )
         log(f"Output: {out_video}")

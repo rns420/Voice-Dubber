@@ -1,0 +1,458 @@
+[
+  {
+    "start": 1.26,
+    "end": 2.74,
+    "hi": "यार यकीन नहीं होता",
+    "en": "dude I can't believe it",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 2.74,
+    "end": 6.44,
+    "hi": "दो साइकल बेशने वाले भाईयों ने एक प्लेन बना दिया",
+    "en": "Two bicycle riding brothers made a plane",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 6.44,
+    "end": 9.42,
+    "hi": "वो भी तब जब न्यू यॉर्क टाइम्स जैसा ख़बते थे",
+    "en": "That too when the news was like New York Times",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 9.42,
+    "end": 12.6,
+    "hi": "कि इंसान को प्लेन बनाने के लिए लगबग दस लाग साल लगेंगे",
+    "en": "That it will take about ten years for humans to build a plane.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 12.6,
+    "end": 13.88,
+    "hi": "दस लाग साल?",
+    "en": "Ten years?",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 13.94,
+    "end": 14.42,
+    "hi": "और क्या?",
+    "en": "What else?",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 14.76,
+    "end": 14.98,
+    "hi": "हट",
+    "en": "move away",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 14.98,
+    "end": 16.5,
+    "hi": "मैं जूट क्यों बोलूंगा यार",
+    "en": "Why should I say jute man?",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 16.5,
+    "end": 17.66,
+    "hi": "पर कैसे यार",
+    "en": "but how friend",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 17.66,
+    "end": 19.52,
+    "hi": "कैसे कर दिया उन्होंने ये काम इतने चल दी",
+    "en": "How did he do this work so long?",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 19.52,
+    "end": 21.9,
+    "hi": "ना तो उन्हें engineering की समझ थी",
+    "en": "Neither did he understand engineering",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 21.9,
+    "end": 23.44,
+    "hi": "ना aerodynamics की",
+    "en": "Na of Aerodynamics",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 23.44,
+    "end": 24.76,
+    "hi": "क्या बकवास है यार",
+    "en": "what nonsense man",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 24.76,
+    "end": 26.86,
+    "hi": "ऐसे तो परेजंदों को भी engineering नहीं आती",
+    "en": "Even our family members don't know engineering like this",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 26.86,
+    "end": 29.16,
+    "hi": "तो इसका मतलब वो हवा में होन नहीं सकते",
+    "en": "So that means they can't be in the air",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 29.16,
+    "end": 30.16,
+    "hi": "क्या वक्वास है ये?",
+    "en": "What nonsense is this?",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 31.93,
+    "end": 32.93,
+    "hi": "देखा तुमने विल पर?",
+    "en": "Did you see it on Will?",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 33.96,
+    "end": 34.96,
+    "hi": "क्या?",
+    "en": "what?",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 34.96,
+    "end": 38.96,
+    "hi": "वही पेजेस हवा में तैर रहे थे जो उसे एक सटीक एंगल पर काट रहे हैं",
+    "en": "The same pages were floating in the air which cut it at a perfect angle",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 42.49,
+    "end": 51.15,
+    "hi": "इसका मतलब हवा में उलने के लिए पावर की नहीं बल्कि कंट्रोल की जरूरत है",
+    "en": "This means that flying in the air requires control, not power.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 51.15,
+    "end": 53.57,
+    "hi": "तो खेल बस wing wrapping का था यार",
+    "en": "So the game was just about wing wrapping, man.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 53.57,
+    "end": 54.77,
+    "hi": "ना कि horse power का",
+    "en": "not horse power",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 54.77,
+    "end": 57.21,
+    "hi": "ठीक ऐसे",
+    "en": "just like this",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 57.21,
+    "end": 59.47,
+    "hi": "देख machines जो होती है ना",
+    "en": "Look at the machines that exist.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 59.47,
+    "end": 61.31,
+    "hi": "वो कुदरती तोर पर unstable होती है",
+    "en": "She is naturally unstable",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 61.31,
+    "end": 63.37,
+    "hi": "तो plane को हवा को हमेशा",
+    "en": "So the plane always needs air",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 63.37,
+    "end": 65.15,
+    "hi": "सटीक एंगल पर काट तरहना पड़ेगा",
+    "en": "Have to cut at a precise angle",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 65.15,
+    "end": 67.15,
+    "hi": "वरना हवा plane को पलबर में पलबर देगा",
+    "en": "Otherwise the wind will pulverize the plane.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 67.15,
+    "end": 68.39,
+    "hi": "वीडियो विभाई",
+    "en": "video vibhaai",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 68.09,
+    "end": 68.41,
+    "hi": "मिला",
+    "en": "got",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 70.65,
+    "end": 73.15,
+    "hi": "मिर्बर, तुम ठीक हो।",
+    "en": "Mirabar, you are fine.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 72.85,
+    "end": 74.69,
+    "hi": "तो तो",
+    "en": "so so",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 75.2,
+    "end": 76.9,
+    "hi": "इन जिन्यासो",
+    "en": "these geniuses",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 76.61,
+    "end": 78.61,
+    "hi": "एंजिनियर्स अपनी केलपलच में गलती कर रहे हो रहे हैं।",
+    "en": "Engineers are making mistakes in their calculations.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 79.39,
+    "end": 82.39,
+    "hi": "फूल लिफ्ट की वैल्यू में गलती कर रहे हो रहे हैं।",
+    "en": "Flowers are making a mistake in the value of lift.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 85.35,
+    "end": 88.85,
+    "hi": "और फिर उन दोनों भाईयों ने अपने गराज में एक छोटा विन टरनल बनाया।",
+    "en": "And then the two brothers built a small win tunnel in their garage.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 88.85,
+    "end": 90.53,
+    "hi": "और दुनिया भर के एंजिनियर्सों को",
+    "en": "and engineers around the world",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 91.27,
+    "end": 93.53,
+    "hi": "गलत सावित कर दिया",
+    "en": "proved wrong",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 94.65,
+    "end": 96.45,
+    "hi": "और लोग कहते हैं कि हम भी पागल",
+    "en": "And people say that we are also crazy",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 96.69,
+    "end": 98.81,
+    "hi": "क्या अगर इंसान को उड़ना ही होता",
+    "en": "What if humans had to fly?",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 98.81,
+    "end": 100.31,
+    "hi": "तो भगवान ने हमें पंग दिए होते",
+    "en": "then god would have crippled us",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 102.36,
+    "end": 103.16,
+    "hi": "हम उड़ सकें",
+    "en": "we can fly",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 105.11,
+    "end": 108.03,
+    "hi": "इसलिए भरगवान ने हमें हिम्मट और दिमाग दिया है, और्विल",
+    "en": "That's why God gave us courage and brains, Orvil",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 108.03,
+    "end": 110.66,
+    "hi": "हिम्मत तो दिमाग दिया है",
+    "en": "Courage is given by the brain",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 110.66,
+    "end": 113.24,
+    "hi": "हर नाकामी के बाद",
+    "en": "after every failure",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 113.24,
+    "end": 114.6,
+    "hi": "लोग उन्हें पागल बुलाते थे",
+    "en": "people called him crazy",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 114.6,
+    "end": 117.2,
+    "hi": "और उन्हें असास दिलाते थे कि इंसान कभी उड़ नहीं पाएगा",
+    "en": "And assured them that humans would never be able to fly.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 117.2,
+    "end": 119.38,
+    "hi": "और फिर दो साइकल बेचने वाले भाईयों ने",
+    "en": "And then two bicycle selling brothers",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 119.38,
+    "end": 121.38,
+    "hi": "17 दिसमर 1903 में",
+    "en": "On 17 December 1903",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 121.38,
+    "end": 123.3,
+    "hi": "पैडल मारकर इंसानों को हवा में उड़ा दिया",
+    "en": "People were thrown into the air by pedaling",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 123.3,
+    "end": 127.58,
+    "hi": "जिसने ये साबित कर दिया कि उड़ने के लिए ना हिम्मत चाहिए",
+    "en": "Who proved that it takes no courage to fly.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 127.58,
+    "end": 132.48,
+    "hi": "और उसी हिम्मत को बांध के इंसानोंने लगबख 70 साल बाद चान पे कदम रग दिये",
+    "en": "And with the same courage, humans set foot on Chan after almost 70 years.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 132.48,
+    "end": 134.16,
+    "hi": "सही कहते थे कभीर बास",
+    "en": "Kabir Bas was right",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 134.16,
+    "end": 137.22,
+    "hi": "करत करत अभ्यास ते जड़मती होत सुजान",
+    "en": "Sujan gets stuck while practicing.",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 137.22,
+    "end": 139.88,
+    "hi": "बैसरी आवजात ते सिलपट पड़े निशान",
+    "en": "traces left behind",
+    "words": [],
+    "speaker": 0
+  },
+  {
+    "start": 139.88,
+    "end": 140.74,
+    "hi": "बाये मेरे से एक चोटर चोटर",
+    "en": "one step left of me",
+    "words": [],
+    "speaker": 1
+  },
+  {
+    "start": 140.74,
+    "end": 142.08,
+    "hi": "सॉरी सॉरी सॉरी अंकल सॉरी",
+    "en": "Sorry sorry sorry uncle sorry",
+    "words": [],
+    "speaker": 0
+  }
+]

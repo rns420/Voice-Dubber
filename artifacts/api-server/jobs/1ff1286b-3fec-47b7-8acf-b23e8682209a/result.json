@@ -1,0 +1,10 @@
+{
+  "output_file": "dubbed_f7b6432e-c9c7-4d03-848c-3394db2c6f56.mp4",
+  "output_path": "/home/runner/workspace/artifacts/api-server/jobs/1ff1286b-3fec-47b7-8acf-b23e8682209a/dubbed_f7b6432e-c9c7-4d03-848c-3394db2c6f56.mp4",
+  "duration": 116.0,
+  "segments_total": 37,
+  "segments_cloned": 37,
+  "segments_fallback": 0,
+  "tts_mode": "ChatterBox / XTTS-v2 voice cloning",
+  "speakers": 2
+}
